@@ -7,6 +7,10 @@ fn emit_check_cfg() {
     let cfgs = [
         "mcu_stm32h503cb",
         "mcu_stm32g431cb",
+        "mcu_rp2350",
+        "mcu_rp2040",
+        "mcu_py32f072",
+        "mcu_py32f403",
         "has_bootloader",
         "bus_i3c",
         "bus_i2c",
@@ -72,6 +76,14 @@ fn main() {
         println!("cargo:rustc-cfg=mcu_stm32h503cb");
     } else if mcu.starts_with("stm32g431") {
         println!("cargo:rustc-cfg=mcu_stm32g431cb");
+    } else if mcu.starts_with("rp2350") {
+        println!("cargo:rustc-cfg=mcu_rp2350");
+    } else if mcu.starts_with("rp2040") {
+        println!("cargo:rustc-cfg=mcu_rp2040");
+    } else if mcu.starts_with("py32f072") {
+        println!("cargo:rustc-cfg=mcu_py32f072");
+    } else if mcu.starts_with("py32f403") {
+        println!("cargo:rustc-cfg=mcu_py32f403");
     }
 
     // Emit primary communication bus capability cfg

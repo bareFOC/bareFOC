@@ -18,8 +18,10 @@ use barefoc_core::traits::sensor::{
 use barefoc_commander::kinematics::{Commander4Axis, KinematicsCommander};
 use barefoc_drivers::comms::registers::{RegisterError, RegisterId, RegisterValue};
 use barefoc_drivers::comms::RegisterBridge;
-use barefoc_drivers::dc::traits::{DCDriver, DCDriverParams};
-use barefoc_drivers::dc::{CurrentMirrorSense, DCDriver2PWM, DCMotor, DummySensor};
+use barefoc_core::current_sense::current_mirror::CurrentMirrorSense;
+use barefoc_core::drivers::dc_2pwm::DCDriver2PWM;
+use barefoc_core::motor::dc::{DCMotor, DummySensor};
+use barefoc_core::traits::driver::{DCDriver, DCDriverParams};
 use barefoc_core::control_table::{
     error_flags, ControlTable, ThermalReadings,
     REG_PRESENT_BUS_VOLTAGE, REG_PRESENT_CURRENT,

@@ -61,6 +61,8 @@ dependencies = [
  "barefoc-core",
  "barefoc-drivers",
  "barefoc-multibus",
+ "barefoc-py32",
+ "barefoc-rp",
  "barefoc-rtt",
  "barefoc-stm32",
  "cortex-m",
@@ -126,8 +128,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "barefoc-py32"
+version = "0.1.0"
+dependencies = [
+ "barefoc-core",
+ "cortex-m",
+ "embedded-hal 1.0.0",
+ "libm",
+]
+
+[[package]]
 name = "barefoc-registers"
 version = "0.1.0"
+
+[[package]]
+name = "barefoc-rp"
+version = "0.1.0"
+dependencies = [
+ "barefoc-core",
+ "cortex-m",
+ "embedded-hal 1.0.0",
+ "libm",
+]
 
 [[package]]
 name = "barefoc-rtt"

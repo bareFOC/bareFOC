@@ -1,8 +1,8 @@
 # bareFOC
 
-TOML-driven, `#![no_std]` Field Oriented Control (FOC) firmware for brushless and gimbal actuators.
+Klipper-style `.cfg`-driven, `#![no_std]` Field Oriented Control (FOC) firmware for brushless and gimbal actuators.
 
-Flash once per board using a declarative `barefoc.toml`, then configure node IDs, kinematics, sensor mapping, and PID gains at runtime over MIPI I3C, CAN, I2C, or UART with non-volatile flash persistence.
+Flash once per board using a declarative `barefoc.cfg`, then configure node IDs, kinematics, sensor mapping, and PID gains at runtime over MIPI I3C, CAN, I2C, or UART with non-volatile flash persistence.
 
 ---
 
@@ -10,9 +10,9 @@ Flash once per board using a declarative `barefoc.toml`, then configure node IDs
 
 | Board | MCU | Gate Driver | Sensor | Host Bus | Config |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **MicroSpora** *(Recommended)* | STM32G431CBU6 | DRV8316 (6-PWM + SPI) | MT6701 (SPI) | FDCAN | [examples/microspora/barefoc.toml](examples/microspora/barefoc.toml) |
-| **FishyServo** | STM32H503KBU6 | Quad DRV8411A | 4x TMAG5273 (I2C Mux) | MIPI I3C | [examples/fishyservo/barefoc.toml](examples/fishyservo/barefoc.toml) |
-| **Miniata** | STM32H503KBU6 | DRV8311H (3-PWM) | Dual MT6701 (Shared SPI) | MIPI I3C / UART | [examples/miniata/barefoc.toml](examples/miniata/barefoc.toml) |
+| **MicroSpora** *(Recommended)* | STM32G431CBU6 | DRV8316 (6-PWM + SPI) | MT6701 (SPI) | FDCAN | [examples/microspora/barefoc.cfg](examples/microspora/barefoc.cfg) |
+| **FishyServo** | STM32H503KBU6 | Quad DRV8411A | 4x TMAG5273 (I2C Mux) | MIPI I3C | [examples/fishyservo/barefoc.cfg](examples/fishyservo/barefoc.cfg) |
+| **Miniata** | STM32H503KBU6 | DRV8311H (3-PWM) | Dual MT6701 (Shared SPI) | MIPI I3C / UART | [examples/miniata/barefoc.cfg](examples/miniata/barefoc.cfg) |
 
 ---
 
@@ -40,19 +40,19 @@ Select any board configuration with `BAREFOC_BOARD`:
 
 ### MicroSpora (`STM32G431`, FDCAN)
 ```bash
-BAREFOC_BOARD=examples/microspora/barefoc.toml \
+BAREFOC_BOARD=examples/microspora/barefoc.cfg \
   cargo build --release --target thumbv7em-none-eabihf --features stm32g4
 ```
 
 ### FishyServo (`STM32H503`, MIPI I3C)
 ```bash
-BAREFOC_BOARD=examples/fishyservo/barefoc.toml \
+BAREFOC_BOARD=examples/fishyservo/barefoc.cfg \
   cargo build --release --target thumbv8m.main-none-eabihf --features stm32h5
 ```
 
 ### Miniata (`STM32H503`, DRV8311H)
 ```bash
-BAREFOC_BOARD=examples/miniata/barefoc.toml \
+BAREFOC_BOARD=examples/miniata/barefoc.cfg \
   cargo build --release --target thumbv8m.main-none-eabihf --features stm32h5
 ```
 
@@ -75,7 +75,7 @@ python3 ../bareBoot/host/scripts/flash_app_over_i3c_usb.py \
 
 ### Via SWD (`probe-rs`)
 ```bash
-BAREFOC_BOARD=examples/microspora/barefoc.toml \
+BAREFOC_BOARD=examples/microspora/barefoc.cfg \
   cargo run --release --target thumbv7em-none-eabihf --features stm32g4
 ```
 

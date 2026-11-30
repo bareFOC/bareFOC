@@ -30,7 +30,7 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
 
     let board_env = env::var("BAREFOC_BOARD")
-        .unwrap_or_else(|_| "examples/microspora/barefoc.toml".to_string());
+        .unwrap_or_else(|_| "examples/microspora/barefoc.cfg".to_string());
     let board_path = if Path::new(&board_env).is_absolute() {
         PathBuf::from(&board_env)
     } else {
@@ -41,10 +41,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOOTLOADER");
     println!("cargo:rerun-if-changed={}", board_path.display());
 
-    let toml_text = fs::read_to_string(&board_path)
+    let cfg_text = fs::read_to_string(&board_path)
         .unwrap_or_else(|e| panic!("Failed to read BAREFOC_BOARD at {}: {e}", board_path.display()));
-    let mut board = bareconfig::bsp::schema::parse_barefoc_toml(&toml_text)
-        .unwrap_or_else(|e| panic!("Invalid barefoc.toml at {}: {e}", board_path.display()));
+    let mut board = bareconfig::bsp::schema::parse_barefoc_cfg(&cfg_text)
+        .unwrap_or_else(|e| panic!("Invalid barefoc.cfg at {}: {e}", board_path.display()));
 
     let bootloader_feature = env::var("CARGO_FEATURE_BOOTLOADER").is_ok();
     if bootloader_feature || board.bootloader.enabled {

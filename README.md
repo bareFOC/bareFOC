@@ -59,7 +59,7 @@ BAREFOC_BOARD=examples/miniata/barefoc.cfg \
 To generate a raw binary for BareBoot flashing:
 ```bash
 arm-none-eabi-objcopy -O binary \
-  target/thumbv8m.main-none-eabihf/release/barefoc-firmware \
+  target/thumbv8m.main-none-eabihf/release/barefoc \
   firmware.bin
 ```
 

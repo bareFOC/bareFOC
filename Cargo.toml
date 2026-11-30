@@ -1,9 +1,9 @@
 [package]
-name = "barefoc-firmware"
+name = "barefoc"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Unified TOML-driven BareFOC firmware crate for supported motor control boards."
+description = "Unified .cfg-driven BareFOC firmware crate for supported motor control boards."
 
 [workspace]
 members = ["."]
@@ -28,7 +28,7 @@ panic-rtt-target = { version = "0.2.0", optional = true }
 panic-halt = { version = "0.2", optional = true }
 heapless = "0.8"
 
-barefoc = { path = "../barefoc-core", default-features = false, features = ["kinematics", "boot"] }
+barefoc-core = { path = "../barefoc-core", default-features = false, features = ["kinematics", "boot"] }
 barefoc-drivers = { path = "../barefoc-drivers/barefoc-drivers", default-features = false }
 barefoc-commander = { path = "../barefoc-comms/barefoc-commander", default-features = false, features = ["barefoc", "embedded-io"] }
 barefoc-multibus = { path = "../barefoc-comms/barefoc-multibus", default-features = false, features = ["simplefoc-profile"] }
@@ -39,7 +39,7 @@ drv83xx-rs = { path = "../barefoc-drivers/drv83xx-rs", default-features = false,
 mt6xxx-rs = { path = "../barefoc-drivers/mt6xxx-rs", default-features = false, features = ["barefoc"] }
 
 [build-dependencies]
-bareconfig = { path = "../bareConfig" }
+barefoc-bsp = { path = "../barefoc-bsp" }
 
 [features]
 default = []

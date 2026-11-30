@@ -43,7 +43,7 @@ fn main() {
 
     let cfg_text = fs::read_to_string(&board_path)
         .unwrap_or_else(|e| panic!("Failed to read BAREFOC_BOARD at {}: {e}", board_path.display()));
-    let mut board = bareconfig::bsp::schema::parse_barefoc_cfg(&cfg_text)
+    let mut board = barefoc_bsp::schema::parse_barefoc_cfg(&cfg_text)
         .unwrap_or_else(|e| panic!("Invalid barefoc.cfg at {}: {e}", board_path.display()));
 
     let bootloader_feature = env::var("CARGO_FEATURE_BOOTLOADER").is_ok();
@@ -54,10 +54,10 @@ fn main() {
         board.memory.app_origin = board.memory.flash_origin;
     }
 
-    let memory_x = bareconfig::bsp::codegen::generate_memory_x(&board);
+    let memory_x = barefoc_bsp::codegen::generate_memory_x(&board);
     fs::write(out_dir.join("memory.x"), memory_x).expect("Failed to write memory.x");
 
-    let bsp_code = bareconfig::bsp::codegen::generate_bsp_rust_code(&board);
+    let bsp_code = barefoc_bsp::codegen::generate_bsp_rust_code(&board);
     fs::write(out_dir.join("bsp_generated.rs"), bsp_code)
         .expect("Failed to write bsp_generated.rs");
 

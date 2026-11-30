@@ -1,10 +1,10 @@
 //! Generic 6-PWM BLDC FOC runner (DRV8316 + SPI encoder + FDCAN/ADC), driven by `crate::bsp`.
 
-use barefoc::current_sense::generic::GenericCurrentSense;
-use barefoc::math::PhaseCurrent;
-use barefoc::motor::base::FOCMotor;
-use barefoc::motor::bldc::BLDCMotor;
-use barefoc::motor::enums::{FOCModulationType, MotionControlType, TorqueControlType};
+use barefoc_core::current_sense::generic::GenericCurrentSense;
+use barefoc_core::math::PhaseCurrent;
+use barefoc_core::motor::base::FOCMotor;
+use barefoc_core::motor::bldc::BLDCMotor;
+use barefoc_core::motor::enums::{FOCModulationType, MotionControlType, TorqueControlType};
 use barefoc_stm32::stm32g4::FocConfig;
 use barefoc_stm32::DwtClock;
 use drv83xx_rs::{Drv8316CsaGain, Drv8316Driver6PWM, Drv8316PwmMode, Drv8316S, Drv8316SlewRate};

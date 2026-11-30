@@ -2,17 +2,17 @@
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use barefoc::common::filter::LowPassFilter;
-use barefoc::common::time::Clock;
-use barefoc::kinematics::calibration::{AutonomousCalibrator, CalibrationConfig};
-use barefoc::kinematics::{
+use barefoc_core::common::filter::LowPassFilter;
+use barefoc_core::common::time::Clock;
+use barefoc_core::kinematics::calibration::{AutonomousCalibrator, CalibrationConfig};
+use barefoc_core::kinematics::{
     ActuatorAssembly, CoupledDifferential, DynamicTransmission, EccentricCam, FourBarBranch,
     FourBarLinkage, LinearGear, LutTransmission, MotorControl, TopologyPreset,
 };
-use barefoc::motor::enums::{MotionControlType, TorqueControlType};
-use barefoc::safety::{SafetyConfig, SafetyInput, SafetySupervisor};
-use barefoc::traits::adc::AdcPin;
-use barefoc::traits::sensor::{
+use barefoc_core::motor::enums::{MotionControlType, TorqueControlType};
+use barefoc_core::safety::{SafetyConfig, SafetyInput, SafetySupervisor};
+use barefoc_core::traits::adc::AdcPin;
+use barefoc_core::traits::sensor::{
     Direction, Sensor, SensorBase, SensorBusControl, SensorConfig, SensorRuntimeConfig, SensorStatus,
 };
 use barefoc_commander::kinematics::{Commander4Axis, KinematicsCommander};
@@ -20,7 +20,7 @@ use barefoc_drivers::comms::registers::{RegisterError, RegisterId, RegisterValue
 use barefoc_drivers::comms::RegisterBridge;
 use barefoc_drivers::dc::traits::{DCDriver, DCDriverParams};
 use barefoc_drivers::dc::{CurrentMirrorSense, DCDriver2PWM, DCMotor, DummySensor};
-use barefoc::control_table::{
+use barefoc_core::control_table::{
     error_flags, ControlTable, ThermalReadings,
     REG_PRESENT_BUS_VOLTAGE, REG_PRESENT_CURRENT,
     REG_PRESENT_POSITION, REG_PRESENT_TEMPERATURE, REG_PRESENT_VELOCITY,
@@ -204,7 +204,7 @@ static ACTIVE_NODE_ID: AtomicU8 = AtomicU8::new(DEFAULT_COMM_ADDRESS);
 
 
 // ---------------------------------------------------------------------------
-// System Clock implementing barefoc::common::time::Clock via Embassy Instant
+// System Clock implementing barefoc_core::common::time::Clock via Embassy Instant
 // ---------------------------------------------------------------------------
 #[derive(Clone, Copy)]
 pub struct EmbassyClock;
@@ -1291,7 +1291,7 @@ async fn motor_task(
                 let any_armed = motors.iter().any(|m| m.enabled != 0);
                 if any_armed {
                     table.write_u32(
-                        barefoc::control_table::REG_PWM_FREQUENCY_HZ,
+                        barefoc_core::control_table::REG_PWM_FREQUENCY_HZ,
                         active_pwm_freq_hz,
                     );
                 } else {

@@ -104,18 +104,18 @@ use embassy_time::{Instant, Timer};
 use embedded_hal::digital::OutputPin;
 use embedded_hal::spi::{Operation, SpiBus, SpiDevice};
 
-use barefoc::common::pid::PIDController;
-use barefoc::common::time::Clock;
-use barefoc::math::{_2PI, _SQRT3_2, normalize_angle, sincos, NOT_SET};
-use barefoc::drivers::bldc_3pwm::BLDCDriver3PWM;
-use barefoc::traits::driver::{BLDCDriver, FOCDriver};
-use barefoc::traits::sensor::Sensor;
-use barefoc::kinematics::actuator::MotorControl;
+use barefoc_core::common::pid::PIDController;
+use barefoc_core::common::time::Clock;
+use barefoc_core::math::{_2PI, _SQRT3_2, normalize_angle, sincos, NOT_SET};
+use barefoc_core::drivers::bldc_3pwm::BLDCDriver3PWM;
+use barefoc_core::traits::driver::{BLDCDriver, FOCDriver};
+use barefoc_core::traits::sensor::Sensor;
+use barefoc_core::kinematics::actuator::MotorControl;
 #[cfg(not(feature = "uart"))]
 use barefoc_multibus::transport::RegServer;
 #[cfg(not(feature = "uart"))]
 use barefoc_stm32::bus_target_i2c::Stm32I2cTarget;
-use barefoc::kinematics::{Actuator1DOF, LinearGear};
+use barefoc_core::kinematics::{Actuator1DOF, LinearGear};
 use drv83xx_rs::{Drv8311CsaGain, Drv8311HDriver3PWM};
 use mt6xxx_rs::{Mt6701, SpiMode};
 

@@ -24,7 +24,8 @@ use crate::hal::{configure_g4_clocks, ExclusiveSpiDevice};
 const VREF: f32 = 3.3;
 
 pub async fn run(_spawner: Spawner) {
-    let p = embassy_stm32::init(configure_g4_clocks());
+    let mut p = embassy_stm32::init(configure_g4_clocks());
+    crate::bsp::embassy_bsp::apply_initial_pins!(p);
     rtt_init_print!();
     rprintln!(
         "{} BareFOC 6-PWM starting ({} Hz)...",

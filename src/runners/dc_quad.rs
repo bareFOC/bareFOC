@@ -2409,7 +2409,8 @@ pub async fn run(_spawner: Spawner) {
     config.rcc.hsi = Some(embassy_stm32::rcc::HSIPrescaler::Div1);
     config.rcc.sys = embassy_stm32::rcc::Sysclk::Hsi;
     config.rcc.voltage_scale = embassy_stm32::rcc::VoltageScale::Scale3;
-    let p = embassy_stm32::init(config);
+    let mut p = embassy_stm32::init(config);
+    crate::bsp::embassy_bsp::apply_initial_pins!(p);
     let boot_start = Instant::now();
 
     // DBGMCU: Keep CoreSight debug clocks running during sleep/stop

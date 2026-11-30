@@ -662,7 +662,8 @@ pub async fn run(_spawner: Spawner) {
 
     let mut config = embassy_stm32::Config::default();
     config.rcc.mux.spi2sel = embassy_stm32::pac::rcc::vals::Spisel::Per;
-    let p = embassy_stm32::init(config);
+    let mut p = embassy_stm32::init(config);
+    crate::bsp::embassy_bsp::apply_initial_pins!(p);
 
     let leds = crate::bsp::embassy_bsp::take_status_led_peripherals!(p);
     let mut led_r = Output::new(leds.led0, Level::Low, Speed::Low);

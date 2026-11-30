@@ -39,7 +39,7 @@ drv83xx-rs = { path = "../barefoc-drivers/drv83xx-rs", default-features = false,
 mt6xxx-rs = { path = "../barefoc-drivers/mt6xxx-rs", default-features = false, features = ["barefoc"] }
 
 [build-dependencies]
-barefoc-bsp = { path = "../barefoc-bsp" }
+bare-bsp = { path = "../bare-bsp", features = ["foc"] }
 
 [features]
 default = []

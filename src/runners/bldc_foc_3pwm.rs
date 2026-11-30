@@ -680,12 +680,19 @@ pub async fn run(_spawner: Spawner) {
         i2c_cfg.timeout = Duration::from_millis(2);
     }
     #[cfg(not(feature = "uart"))]
-    let alt_i2c = crate::bsp::embassy_bsp::take_alt_i2c_peripherals!(p);
-    #[cfg(not(feature = "uart"))]
+    let comm = crate::bsp::embassy_bsp::take_comm_peripherals!(p);
+    #[cfg(all(not(feature = "uart"), bus_i2c))]
     let i2c = embassy_stm32::i2c::I2c::new_blocking(
-        alt_i2c.bus,
-        alt_i2c.scl,
-        alt_i2c.sda,
+        comm.bus,
+        comm.tx_scl,
+        comm.rx_sda,
+        i2c_cfg,
+    );
+    #[cfg(all(not(feature = "uart"), not(bus_i2c)))]
+    let i2c = embassy_stm32::i2c::I2c::new_blocking(
+        p.I2C1,
+        comm.tx_scl,
+        comm.rx_sda,
         i2c_cfg,
     );
     #[cfg(feature = "uart")]
@@ -1806,7 +1813,10 @@ pub async fn run(_spawner: Spawner) {
         #[cfg(not(feature = "uart"))]
         {
         // ---- I2C control-table service (before motor step) -----------------
-        let _ = i2c_target.service_once::<crate::bsp::embassy_bsp::HostAltI2c>();
+        #[cfg(bus_i2c)]
+        let _ = i2c_target.service_once::<crate::bsp::embassy_bsp::HostBus>();
+        #[cfg(not(bus_i2c))]
+        let _ = i2c_target.service_once::<embassy_stm32::peripherals::I2C1>();
 
         // Handle command flags raised by register hooks.
         let (do_calib, do_zero, do_reboot_bl, do_reboot_sys, do_save, do_load, do_erase) = {

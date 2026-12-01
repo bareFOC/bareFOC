@@ -8,10 +8,9 @@ use barefoc_core::kinematics::{
     CoupledDifferential, DynamicTransmission, EccentricCam, FourBarBranch, FourBarLinkage,
     LinearGear, LutTransmission, MotorControl,
 };
-use barefoc_core::motor::dc::{DCMotor, DummyCurrentSense, DummySensor};
+use barefoc_core::motor::dc::DCMotor;
 use barefoc_core::traits::adc::AdcPin;
 use barefoc_core::traits::current_sense::CurrentSense;
-use barefoc_core::traits::sensor::{Sensor, SensorBase, SensorStatus};
 use barefoc_drivers::comms::registers::{RegisterError, RegisterId, RegisterValue};
 use barefoc_drivers::comms::RegisterBridge;
 use barefoc_stm32::stm32h5::flash_storage::{KinematicsFlashConfig, MAX_FLASH_LUT_POINTS};
@@ -19,10 +18,9 @@ use barefoc_stm32::stm32h5::H5FlashStorage;
 use embassy_stm32::adc::{Adc, SampleTime};
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::Blocking;
-use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, ThreadModeRawMutex};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant};
-use tmag_rs::barefoc::Tmag5273Sensor;
 
 use crate::bsp::embassy_bsp::{BspAdcPin, DcChannelDriver, VbusAdcPeripheral};
 use crate::bsp::{N_JOINTS, N_MOTORS, N_SENSORS};
@@ -181,7 +179,7 @@ pub static CLOCK: EmbassyClock = EmbassyClock;
 // ADC1 Channel Multiplexer & AdcPin Adapter
 // ---------------------------------------------------------------------------
 pub static GLOBAL_ADC: Mutex<
-    ThreadModeRawMutex,
+    CriticalSectionRawMutex,
     RefCell<Option<Adc<'static, VbusAdcPeripheral, Blocking>>>,
 > = Mutex::new(RefCell::new(None));
 
@@ -258,6 +256,12 @@ pub struct SharedServoState {
     pub sensor_averaging: u8,
     pub sensor_crc_enable: u8,
     pub sensor_fault_status: u8,
+    pub sensor_tempco: u8,
+    pub sensor_read_mode: u8,
+    pub sensor_gain_channel: u8,
+    pub sensor_gain: u8,
+    pub sensor_offset_1: i8,
+    pub sensor_offset_2: i8,
 }
 
 impl SharedServoState {
@@ -289,6 +293,12 @@ impl SharedServoState {
             sensor_averaging: 0,
             sensor_crc_enable: 0,
             sensor_fault_status: 0,
+            sensor_tempco: 0,
+            sensor_read_mode: 0,
+            sensor_gain_channel: 0,
+            sensor_gain: 0,
+            sensor_offset_1: 0,
+            sensor_offset_2: 0,
         }
     }
 }
@@ -326,6 +336,12 @@ impl RegisterBridge for SharedServoState {
             RegisterId::SensorAveraging => Ok(RegisterValue::U8(self.sensor_averaging)),
             RegisterId::SensorCrcEnable => Ok(RegisterValue::U8(self.sensor_crc_enable)),
             RegisterId::SensorFaultStatus => Ok(RegisterValue::U8(self.sensor_fault_status)),
+            RegisterId::SensorTempco => Ok(RegisterValue::U8(self.sensor_tempco)),
+            RegisterId::SensorReadMode => Ok(RegisterValue::U8(self.sensor_read_mode)),
+            RegisterId::SensorGainChannel => Ok(RegisterValue::U8(self.sensor_gain_channel)),
+            RegisterId::SensorGain => Ok(RegisterValue::U8(self.sensor_gain)),
+            RegisterId::SensorOffset1 => Ok(RegisterValue::U8(self.sensor_offset_1 as u8)),
+            RegisterId::SensorOffset2 => Ok(RegisterValue::U8(self.sensor_offset_2 as u8)),
             RegisterId::NumMotors => Ok(RegisterValue::U8(N_MOTORS as u8)),
             RegisterId::MotorAddress => Ok(RegisterValue::U8(ACTIVE_NODE_ID.load(Ordering::Relaxed))),
             RegisterId::TransmissionType
@@ -514,6 +530,30 @@ impl RegisterBridge for SharedServoState {
             }
             (RegisterId::SensorCrcEnable, RegisterValue::U8(v)) => {
                 self.sensor_crc_enable = v;
+                Ok(())
+            }
+            (RegisterId::SensorTempco, RegisterValue::U8(v)) => {
+                self.sensor_tempco = v;
+                Ok(())
+            }
+            (RegisterId::SensorReadMode, RegisterValue::U8(v)) => {
+                self.sensor_read_mode = v;
+                Ok(())
+            }
+            (RegisterId::SensorGainChannel, RegisterValue::U8(v)) => {
+                self.sensor_gain_channel = v;
+                Ok(())
+            }
+            (RegisterId::SensorGain, RegisterValue::U8(v)) => {
+                self.sensor_gain = v;
+                Ok(())
+            }
+            (RegisterId::SensorOffset1, RegisterValue::U8(v)) => {
+                self.sensor_offset_1 = v as i8;
+                Ok(())
+            }
+            (RegisterId::SensorOffset2, RegisterValue::U8(v)) => {
+                self.sensor_offset_2 = v as i8;
                 Ok(())
             }
             (RegisterId::MotorAddress, RegisterValue::U8(v)) => {
@@ -716,46 +756,12 @@ pub static SHARED_DC: Mutex<CriticalSectionRawMutex, RefCell<DcRunnerState<N_MOT
 // Unified Sensor & Current-Sense Enums
 // ---------------------------------------------------------------------------
 #[allow(dead_code)]
-pub enum DcSensor<I2C: embedded_hal::i2c::I2c> {
-    Tmag(Tmag5273Sensor<I2C>),
-    Fallback(DummySensor<EmbassyClock>),
-}
-
-impl<I2C: embedded_hal::i2c::I2c> Sensor<EmbassyClock> for DcSensor<I2C> {
-    fn base(&self) -> &SensorBase {
-        match self {
-            Self::Tmag(s) => <Tmag5273Sensor<I2C> as Sensor<EmbassyClock>>::base(s),
-            Self::Fallback(s) => <DummySensor<EmbassyClock> as Sensor<EmbassyClock>>::base(s),
-        }
-    }
-
-    fn base_mut(&mut self) -> &mut SensorBase {
-        match self {
-            Self::Tmag(s) => <Tmag5273Sensor<I2C> as Sensor<EmbassyClock>>::base_mut(s),
-            Self::Fallback(s) => <DummySensor<EmbassyClock> as Sensor<EmbassyClock>>::base_mut(s),
-        }
-    }
-
-    fn get_sensor_angle(&self) -> f32 {
-        match self {
-            Self::Tmag(s) => <Tmag5273Sensor<I2C> as Sensor<EmbassyClock>>::get_sensor_angle(s),
-            Self::Fallback(s) => {
-                <DummySensor<EmbassyClock> as Sensor<EmbassyClock>>::get_sensor_angle(s)
-            }
-        }
-    }
-
-    fn status(&self) -> SensorStatus {
-        match self {
-            Self::Tmag(s) => <Tmag5273Sensor<I2C> as Sensor<EmbassyClock>>::status(s),
-            Self::Fallback(s) => <DummySensor<EmbassyClock> as Sensor<EmbassyClock>>::status(s),
-        }
-    }
-}
+pub type DcSensor<I2C> =
+    crate::runners::sensor::UniversalSensor<I2C, crate::runners::sensor::NoSpi, EmbassyClock>;
 
 pub enum DcCurrentSense {
     Mirror(CurrentMirrorSense<Stm32AdcPin, EmbassyClock>),
-    Dummy(DummyCurrentSense),
+    Dummy(barefoc_core::motor::dc::DummyCurrentSense),
 }
 
 impl DcCurrentSense {

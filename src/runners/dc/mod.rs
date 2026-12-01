@@ -39,8 +39,7 @@ use embassy_stm32::time::Hertz;
 use embassy_stm32::usart::Uart;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use rtt_target::{rprintln, DownChannel};
-use tmag_rs::barefoc::Tmag5273Sensor;
-use tmag_rs::{AngleEnable, DeviceVariant, MagneticChannel, OperatingMode, Range, Tmag5273};
+use tmag_rs::DeviceVariant;
 
 use crate::bsp::{N_MOTORS, N_SENSORS};
 use commands::handle_unified_command;
@@ -155,6 +154,12 @@ fn load_boot_config(
     let persisted_range = boot_table.sensor_range();
     let persisted_avg = boot_table.sensor_averaging();
     let persisted_crc = if boot_table.sensor_crc_enable() { 1u8 } else { 0u8 };
+    let persisted_tempco = boot_table.sensor_tempco();
+    let persisted_read_mode = boot_table.sensor_read_mode();
+    let persisted_gain_channel = boot_table.sensor_gain_channel();
+    let persisted_gain = boot_table.sensor_gain();
+    let persisted_offset_1 = boot_table.sensor_offset_1();
+    let persisted_offset_2 = boot_table.sensor_offset_2();
     if persisted_p_ang.is_finite() && persisted_p_ang > 0.0 {
         for m in initial_motors.iter_mut() {
             m.p_angle = persisted_p_ang;
@@ -179,6 +184,12 @@ fn load_boot_config(
             m.sensor_range = persisted_range;
             m.sensor_averaging = persisted_avg;
             m.sensor_crc_enable = persisted_crc;
+            m.sensor_tempco = persisted_tempco;
+            m.sensor_read_mode = persisted_read_mode;
+            m.sensor_gain_channel = persisted_gain_channel;
+            m.sensor_gain = persisted_gain;
+            m.sensor_offset_1 = persisted_offset_1;
+            m.sensor_offset_2 = persisted_offset_2;
         }
     }
 
@@ -350,28 +361,28 @@ fn init_board_and_motors(
             .get(slot_idx)
             .map(|s| (s.motor as usize).min(N_MOTORS - 1))
             .unwrap_or(slot_idx.min(N_MOTORS - 1));
-        let init_range = if initial_motors[motor_idx].sensor_range == 0 {
-            Range::Low
-        } else {
-            Range::High
+        let m_cfg = &initial_motors[motor_idx];
+        let sensor_cfg = SensorConfig {
+            range: m_cfg.sensor_range,
+            averaging: m_cfg.sensor_averaging,
+            power_mode: 0,
+            crc_enabled: m_cfg.sensor_crc_enable != 0,
+            glitch_filter: true,
+            tempco: m_cfg.sensor_tempco,
+            read_mode: m_cfg.sensor_read_mode,
+            gain_channel: m_cfg.sensor_gain_channel,
+            gain: m_cfg.sensor_gain,
+            offset_1: m_cfg.sensor_offset_1,
+            offset_2: m_cfg.sensor_offset_2,
         };
-        let init_avg =
-            tmag_rs::ConversionAverage::try_from(initial_motors[motor_idx].sensor_averaging)
-                .unwrap_or(tmag_rs::ConversionAverage::Avg1x);
-        let init_crc = initial_motors[motor_idx].sensor_crc_enable != 0;
 
-        if let Ok(dev) = Tmag5273::builder(crate::hal::SharedI2cDevice::new(shared_i2c), addr)
-            .variant(variant)
-            .operating_mode(OperatingMode::ContinuousMeasure)
-            .channels(MagneticChannel::XYZ)
-            .angle_enabled(AngleEnable::XY)
-            .xy_range(init_range)
-            .z_range(init_range)
-            .averaging(init_avg)
-            .crc_enabled(init_crc)
-            .build()
-        {
-            slot_sensors[slot_idx] = Some(DcSensor::Tmag(Tmag5273Sensor::new(dev)));
+        if let Ok(sensor) = DcSensor::build_tmag5273(
+            crate::hal::SharedI2cDevice::new(shared_i2c),
+            addr,
+            variant,
+            sensor_cfg,
+        ) {
+            slot_sensors[slot_idx] = Some(sensor);
         }
     }
 
@@ -528,7 +539,13 @@ async fn motor_task(
             averaging: m0.sensor_averaging,
             power_mode: 0,
             crc_enabled: m0.sensor_crc_enable != 0,
-            glitch_filter: false,
+            glitch_filter: true,
+            tempco: m0.sensor_tempco,
+            read_mode: m0.sensor_read_mode,
+            gain_channel: m0.sensor_gain_channel,
+            gain: m0.sensor_gain,
+            offset_1: m0.sensor_offset_1,
+            offset_2: m0.sensor_offset_2,
         }
     });
 
@@ -610,11 +627,17 @@ async fn motor_task(
             averaging: motor_states[0].sensor_averaging,
             power_mode: 0,
             crc_enabled: motor_states[0].sensor_crc_enable != 0,
-            glitch_filter: false,
+            glitch_filter: true,
+            tempco: motor_states[0].sensor_tempco,
+            read_mode: motor_states[0].sensor_read_mode,
+            gain_channel: motor_states[0].sensor_gain_channel,
+            gain: motor_states[0].sensor_gain,
+            offset_1: motor_states[0].sensor_offset_1,
+            offset_2: motor_states[0].sensor_offset_2,
         };
         if target_sensor_cfg != last_sensor_cfg {
-            if let Some(DcSensor::Tmag(ref mut tmag)) = motors[0].sensor_mut() {
-                if tmag.apply_sensor_config(target_sensor_cfg).is_ok() {
+            if let Some(sensor) = motors[0].sensor_mut() {
+                if sensor.apply_sensor_config(target_sensor_cfg).is_ok() {
                     last_sensor_cfg = target_sensor_cfg;
                 }
             } else {
@@ -685,8 +708,8 @@ async fn motor_task(
             }
 
             if i == 0 {
-                if let Some(DcSensor::Tmag(ref tmag)) = mot.sensor() {
-                    if tmag.consecutive_errors() >= 3 {
+                if let Some(sensor) = mot.sensor() {
+                    if sensor.consecutive_errors() >= 3 {
                         let _ = i2c1_bus.recover_bus();
                     }
                 }
@@ -824,6 +847,12 @@ async fn motor_task(
             table.set_sensor_range(dc_motors[0].sensor_range);
             table.set_sensor_averaging(dc_motors[0].sensor_averaging);
             table.set_sensor_crc_enable(dc_motors[0].sensor_crc_enable != 0);
+            table.set_sensor_tempco(dc_motors[0].sensor_tempco);
+            table.set_sensor_read_mode(dc_motors[0].sensor_read_mode);
+            table.set_sensor_gain_channel(dc_motors[0].sensor_gain_channel);
+            table.set_sensor_gain(dc_motors[0].sensor_gain);
+            table.set_sensor_offset_1(dc_motors[0].sensor_offset_1);
+            table.set_sensor_offset_2(dc_motors[0].sensor_offset_2);
 
             let desired_pwm_hz = table.pwm_frequency_hz();
             if desired_pwm_hz != active_pwm_freq_hz {

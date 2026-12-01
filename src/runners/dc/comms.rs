@@ -186,6 +186,12 @@ fn latch_write_phase_to_shared_dc(target: &mut TargetType) {
             s.motors[i].sensor_range = motors[i].sensor_range;
             s.motors[i].sensor_averaging = motors[i].sensor_averaging;
             s.motors[i].sensor_crc_enable = motors[i].sensor_crc_enable;
+            s.motors[i].sensor_tempco = motors[i].sensor_tempco;
+            s.motors[i].sensor_read_mode = motors[i].sensor_read_mode;
+            s.motors[i].sensor_gain_channel = motors[i].sensor_gain_channel;
+            s.motors[i].sensor_gain = motors[i].sensor_gain;
+            s.motors[i].sensor_offset_1 = motors[i].sensor_offset_1;
+            s.motors[i].sensor_offset_2 = motors[i].sensor_offset_2;
         }
     });
 }
@@ -233,6 +239,30 @@ pub fn build_multibus_map(
     let _ = multibus_map.set(
         reg_offset(barefoc_drivers::comms::registers::RegisterId::SensorCrcEnable),
         &[initial_motors[0].sensor_crc_enable],
+    );
+    let _ = multibus_map.set(
+        reg_offset(barefoc_drivers::comms::registers::RegisterId::SensorTempco),
+        &[initial_motors[0].sensor_tempco],
+    );
+    let _ = multibus_map.set(
+        reg_offset(barefoc_drivers::comms::registers::RegisterId::SensorReadMode),
+        &[initial_motors[0].sensor_read_mode],
+    );
+    let _ = multibus_map.set(
+        reg_offset(barefoc_drivers::comms::registers::RegisterId::SensorGainChannel),
+        &[initial_motors[0].sensor_gain_channel],
+    );
+    let _ = multibus_map.set(
+        reg_offset(barefoc_drivers::comms::registers::RegisterId::SensorGain),
+        &[initial_motors[0].sensor_gain],
+    );
+    let _ = multibus_map.set(
+        reg_offset(barefoc_drivers::comms::registers::RegisterId::SensorOffset1),
+        &[initial_motors[0].sensor_offset_1 as u8],
+    );
+    let _ = multibus_map.set(
+        reg_offset(barefoc_drivers::comms::registers::RegisterId::SensorOffset2),
+        &[initial_motors[0].sensor_offset_2 as u8],
     );
 
     register_save_config_hook(&mut multibus_map, multibus_save_config_hook)

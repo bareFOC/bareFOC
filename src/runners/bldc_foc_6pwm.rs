@@ -15,10 +15,11 @@ use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::spi::{Config as SpiConfig, Spi, MODE_1};
 use embassy_stm32::time::Hertz;
 use embedded_can::StandardId;
-use mt6xxx_rs::{Config as Mt6701Config, Mt6701, SpiMode};
+use mt6xxx_rs::SpiMode;
 use rtt_target::{rprintln, rtt_init_print};
 
 use crate::hal::{configure_g4_clocks, ExclusiveSpiDevice};
+use crate::runners::sensor::{NoI2c, UniversalSensor};
 
 /// ADC reference voltage in volts.
 const VREF: f32 = 3.3;
@@ -110,13 +111,10 @@ pub async fn run(_spawner: Spawner) {
     let enc_cs = Output::new(sens.cs, Level::High, Speed::High);
     let enc_spi_dev = ExclusiveSpiDevice::new(spi1, enc_cs);
 
-    let encoder = Mt6701::with_config(
+    let encoder = UniversalSensor::<NoI2c, _, DwtClock>::build_mt6701(
         enc_spi_dev,
-        Mt6701Config {
-            spi_mode: SpiMode::Mode1,
-            crc_init: 0,
-            max_retries: 3,
-        },
+        SpiMode::Mode1,
+        3,
     );
 
     // 5. Wire BLDCMotor

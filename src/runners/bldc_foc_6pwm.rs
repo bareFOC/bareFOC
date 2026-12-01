@@ -75,7 +75,7 @@ pub async fn run(_spawner: Spawner) {
     let clock = foc_cfg.init_clock(crate::bsp::SYSTEM_CLOCK_HZ);
 
     // 2. TIM1 6-PWM stage (typed from barefoc.toml)
-    let gd = crate::bsp::embassy_bsp::take_gate_driver_peripherals!(p);
+    let gd = crate::bsp::embassy_bsp::take_motor_driver_peripherals!(p);
     let pwm_driver = foc_cfg.build_6pwm_driver(
         gd.timer,
         gd.inh_c,

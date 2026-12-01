@@ -19,6 +19,16 @@ fn emit_check_cfg() {
         "drv_drv8411a",
         "drv_drv8316",
         "drv_drv8311",
+        "drv_generic_1pwm",
+        "drv_generic_2pwm",
+        "drv_generic_3pwm",
+        "drv_generic_6pwm",
+        "drv_stepper_2pwm",
+        "drv_stepper_4pwm",
+        "topology_h_bridge",
+        "topology_half_bridge",
+        "topology_stepper",
+        "multi_driver",
         "sensor_tmag5273",
         "sensor_mt6701",
         "kinematics_2dof",
@@ -106,16 +116,48 @@ fn main() {
         _ => {}
     }
 
-    // Emit gate driver capability cfg
-    let drv_type = board
-        .primary_gate_driver()
-        .map(|(_, g)| g.driver_type.to_ascii_lowercase())
-        .unwrap_or_default();
-    match drv_type.as_str() {
-        "drv8411a" => println!("cargo:rustc-cfg=drv_drv8411a"),
-        "drv8316" => println!("cargo:rustc-cfg=drv_drv8316"),
-        "drv8311" => println!("cargo:rustc-cfg=drv_drv8311"),
-        _ => {}
+    // Emit motor driver & topology capability cfgs across all [motor_driver] blocks
+    if board.motor_driver.len() > 1 {
+        println!("cargo:rustc-cfg=multi_driver");
+    }
+    let mut has_h_bridge = false;
+    let mut has_half_bridge = false;
+    let mut has_stepper = false;
+    let mut emitted_cfgs: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+    for gd in board.motor_driver.values() {
+        let drv_type = gd.driver_type.to_ascii_lowercase();
+        let cfg_flag = match drv_type.as_str() {
+            "drv8411a" => Some("drv_drv8411a"),
+            "drv8316" => Some("drv_drv8316"),
+            "drv8311" => Some("drv_drv8311"),
+            "generic_1pwm" => Some("drv_generic_1pwm"),
+            "generic_2pwm" => Some("drv_generic_2pwm"),
+            "generic_3pwm" => Some("drv_generic_3pwm"),
+            "generic_6pwm" => Some("drv_generic_6pwm"),
+            "stepper_2pwm" => Some("drv_stepper_2pwm"),
+            "stepper_4pwm" => Some("drv_stepper_4pwm"),
+            _ => None,
+        };
+        if let Some(flag) = cfg_flag {
+            if emitted_cfgs.insert(flag) {
+                println!("cargo:rustc-cfg={flag}");
+            }
+        }
+        match gd.topology.to_ascii_lowercase().as_str() {
+            "h_bridge" => has_h_bridge = true,
+            "half_bridge" => has_half_bridge = true,
+            "stepper" => has_stepper = true,
+            _ => {}
+        }
+    }
+    if has_h_bridge {
+        println!("cargo:rustc-cfg=topology_h_bridge");
+    }
+    if has_half_bridge {
+        println!("cargo:rustc-cfg=topology_half_bridge");
+    }
+    if has_stepper {
+        println!("cargo:rustc-cfg=topology_stepper");
     }
 
     // Emit sensor capability cfg

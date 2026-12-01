@@ -845,7 +845,7 @@ pub async fn run(_spawner: Spawner) {
         .with_max_retries(3);
 
     // ---- 3-PWM + Gate Driver (from barefoc.toml) ---------------------------
-    let gd = crate::bsp::embassy_bsp::take_gate_driver_peripherals!(p);
+    let gd = crate::bsp::embassy_bsp::take_motor_driver_peripherals!(p);
     let ch1 = PwmPin::new(gd.inh_c, OutputType::PushPull);
     let ch2 = PwmPin::new(gd.inh_b, OutputType::PushPull);
     let ch3 = PwmPin::new(gd.inh_a, OutputType::PushPull);

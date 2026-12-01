@@ -1,0 +1,1092 @@
+mod commands;
+#[cfg(bus_i3c)]
+mod comms;
+mod state;
+
+use core::cell::RefCell;
+use core::sync::atomic::Ordering;
+
+use barefoc_commander::kinematics::CommanderNAxis;
+use barefoc_core::common::filter::LowPassFilter;
+use barefoc_core::common::time::Clock;
+use barefoc_core::control_table::{
+    error_flags, ControlTable, ThermalReadings, CMD_REBOOT_BOOTLOADER, CMD_SAVE_CONFIG,
+    REG_GOAL_POSITION, REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT, REG_POS_P_GAIN,
+    REG_PRESENT_BUS_VOLTAGE, REG_PRESENT_CURRENT, REG_PRESENT_POSITION, REG_PRESENT_TEMPERATURE,
+    REG_PRESENT_VELOCITY, REG_REBOOT_CMD, REG_SAVE_CONFIG_CMD, REG_VEL_D_GAIN, REG_VEL_I_GAIN,
+    REG_VEL_P_GAIN, REG_VELOCITY_LIMIT, REG_VOLTAGE_LIMIT,
+};
+use barefoc_core::current_sense::current_mirror::CurrentMirrorSense;
+use barefoc_core::kinematics::calibration::{AutonomousCalibrator, CalibrationConfig};
+use barefoc_core::kinematics::{ActuatorAssembly, DynamicTransmission, MotorControl};
+use barefoc_core::motor::dc::{DCMotor, DummyCurrentSense, DummySensor};
+use barefoc_core::motor::enums::{MotionControlType, TorqueControlType};
+use barefoc_core::safety::{SafetyConfig, SafetyInput, SafetySupervisor};
+use barefoc_core::traits::adc::AdcPin;
+use barefoc_core::traits::driver::DCDriver;
+use barefoc_core::traits::sensor::{
+    Direction, Sensor, SensorBusControl, SensorConfig, SensorRuntimeConfig, SensorStatus,
+};
+use barefoc_stm32::stm32h5::flash_storage::{KinematicsFlashConfig, MAX_FLASH_LUT_POINTS};
+use barefoc_stm32::stm32h5::H5FlashStorage;
+use barefoc_stm32::Stm32I2cBusControl;
+use embassy_executor::Spawner;
+use embassy_stm32::adc::{Adc, SampleTime};
+use embassy_stm32::gpio::Output;
+use embassy_stm32::i2c::{Config as I2cConfig, I2c, Master};
+use embassy_stm32::mode::Blocking;
+use embassy_stm32::time::Hertz;
+use embassy_stm32::usart::Uart;
+use embassy_time::{Duration, Instant, Ticker, Timer};
+use rtt_target::{rprintln, DownChannel};
+use tmag_rs::barefoc::Tmag5273Sensor;
+use tmag_rs::{AngleEnable, DeviceVariant, MagneticChannel, OperatingMode, Range, Tmag5273};
+
+use crate::bsp::{N_MOTORS, N_SENSORS};
+use commands::handle_unified_command;
+    #[cfg(bus_i3c)]
+    use state::DEFAULT_COMM_ADDRESS;
+    use state::{
+        build_dynamic_transmission, clamp_coupling_mask, derive_uid_node_id,
+        read_internal_temperature, read_soft_reset_mailbox, write_soft_reset_mailbox,
+        AssemblyDCMotor, DCMotorType, DcCurrentSense, DcSensor, EmbassyClock, MotorSensorType,
+        SharedServoState, SoftResetMailbox, Stm32AdcPin, ACTIVE_NODE_ID, BOOT_GUARD_CLEARED,
+        CLOCK, GLOBAL_ADC, GLOBAL_STORAGE, I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE, REQUEST_CANBOOT,
+        RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED, SHARED_CONTROL_TABLE, SHARED_DC, TMAG_DETECTED,
+        UID_BASE,
+    };
+
+static mut SENSOR_I2C_BUS: core::mem::MaybeUninit<RefCell<I2c<'static, Blocking, Master>>> =
+    core::mem::MaybeUninit::uninit();
+static mut MOTORS_STORE: core::mem::MaybeUninit<[DCMotorType; N_MOTORS]> =
+    core::mem::MaybeUninit::uninit();
+static mut ASSEMBLY_STORE: core::mem::MaybeUninit<ActuatorAssembly<N_MOTORS, N_SENSORS>> =
+    core::mem::MaybeUninit::uninit();
+static mut COMMANDER_STORE: core::mem::MaybeUninit<CommanderNAxis<N_MOTORS, EmbassyClock>> =
+    core::mem::MaybeUninit::uninit();
+
+#[inline(never)]
+fn load_boot_config(
+    flash_peri: embassy_stm32::Peri<'static, embassy_stm32::peripherals::FLASH>,
+    dynamic_node_id: u8,
+    mailbox_valid: bool,
+) -> (u8, [SharedServoState; N_MOTORS]) {
+    let flash = embassy_stm32::flash::Flash::new_blocking(
+        flash_peri,
+        embassy_stm32::flash::Config::default(),
+    );
+    let mut storage = H5FlashStorage::new(flash);
+    let mut boot_table = ControlTable::new();
+    let mut boot_kin = KinematicsFlashConfig::default();
+    if storage.load_config_v2(&mut boot_table, &mut boot_kin).is_err() {
+        boot_table.set_error_flag(error_flags::FLASH_CORRUPT);
+    }
+
+    let mut uid = [0u8; 12];
+    let sector15_first_word: u32;
+    let icache_was_en = embassy_stm32::pac::ICACHE.cr().read().en();
+    if icache_was_en {
+        embassy_stm32::pac::ICACHE.cr().modify(|w| w.set_en(false));
+        while embassy_stm32::pac::ICACHE.sr().read().busyf() {}
+    }
+    unsafe {
+        let uid_ptr = UID_BASE as *const u32;
+        let w0 = core::ptr::read_volatile(uid_ptr.add(0)).to_le_bytes();
+        let w1 = core::ptr::read_volatile(uid_ptr.add(1)).to_le_bytes();
+        let w2 = core::ptr::read_volatile(uid_ptr.add(2)).to_le_bytes();
+        uid[0..4].copy_from_slice(&w0);
+        uid[4..8].copy_from_slice(&w1);
+        uid[8..12].copy_from_slice(&w2);
+        let sector15_ptr =
+            (0x0800_0000u32 + barefoc_stm32::stm32h5::flash_storage::SECTOR_15_OFFSET) as *const u32;
+        sector15_first_word = core::ptr::read_volatile(sector15_ptr);
+    }
+    if icache_was_en {
+        embassy_stm32::pac::ICACHE.cr().modify(|w| w.set_en(true));
+    }
+    boot_table.set_hardware_uid(&uid);
+
+    let blank_nvm = sector15_first_word == 0xFFFF_FFFF;
+    if blank_nvm {
+        let mask = clamp_coupling_mask(crate::bsp::KINEMATICS_COUPLING_MASK);
+        boot_kin.coupling_mask = mask;
+        boot_kin.sensor_map = crate::bsp::KINEMATICS_SENSOR_MAP;
+        boot_table.set_coupling_mask(mask);
+        for (idx, joint) in crate::bsp::KINEMATICS_JOINTS.iter().take(4).enumerate() {
+            boot_table.set_joint_name(idx, joint.name);
+        }
+        rprintln!(
+            "Seeded blank NVM with coupling mask 0x{:02X} and {} named joints",
+            mask,
+            crate::bsp::KINEMATICS_JOINT_COUNT
+        );
+    }
+
+    let (active_node_id, id_source) = if mailbox_valid && (0x08..=0x77).contains(&dynamic_node_id) {
+        boot_table.set_node_id(dynamic_node_id);
+        (dynamic_node_id, "SoftResetMailbox (Tier 1)")
+    } else if (0x08..=0x77).contains(&boot_table.node_id()) {
+        (boot_table.node_id(), "NVM FlashStorage (Tier 2)")
+    } else {
+        let uid_id = derive_uid_node_id(&uid);
+        boot_table.set_node_id(uid_id);
+        (uid_id, "Silicon UID Hash (Tier 3)")
+    };
+    rprintln!("Active NodeId = 0x{:02X} (source: {})", active_node_id, id_source);
+    ACTIVE_NODE_ID.store(active_node_id, Ordering::Relaxed);
+
+    if (boot_table.hardware_error_status() & error_flags::FLASH_CORRUPT) != 0
+        && sector15_first_word == 0xFFFF_FFFF
+    {
+        if storage.save_config_v2(&boot_table, &boot_kin).is_ok() {
+            boot_table.clear_error_flag(error_flags::FLASH_CORRUPT);
+            rprintln!("Blank Sector 15 auto-provisioned (v2); FLASH_CORRUPT cleared.");
+        }
+    }
+
+    let mut initial_motors = [SharedServoState::new(); N_MOTORS];
+    let persisted_p_ang = boot_table.read_f32(REG_POS_P_GAIN);
+    let persisted_v_p = boot_table.read_f32(REG_VEL_P_GAIN);
+    let persisted_v_i = boot_table.read_f32(REG_VEL_I_GAIN);
+    let persisted_v_d = boot_table.read_f32(REG_VEL_D_GAIN);
+    let persisted_v_lim = boot_table.read_f32(REG_VOLTAGE_LIMIT);
+    let persisted_vel_lim = boot_table.read_f32(REG_VELOCITY_LIMIT);
+    let persisted_bus_hz = boot_table.sensor_bus_freq_hz();
+    let persisted_range = boot_table.sensor_range();
+    let persisted_avg = boot_table.sensor_averaging();
+    let persisted_crc = if boot_table.sensor_crc_enable() { 1u8 } else { 0u8 };
+    if persisted_p_ang.is_finite() && persisted_p_ang > 0.0 {
+        for m in initial_motors.iter_mut() {
+            m.p_angle = persisted_p_ang;
+            if persisted_v_p.is_finite() && persisted_v_p > 0.0 {
+                m.pid_vel_p = persisted_v_p;
+            }
+            if persisted_v_i.is_finite() && persisted_v_i >= 0.0 {
+                m.pid_vel_i = persisted_v_i;
+            }
+            if persisted_v_d.is_finite() && persisted_v_d >= 0.0 {
+                m.pid_vel_d = persisted_v_d;
+            }
+            if persisted_v_lim.is_finite() && persisted_v_lim > 0.0 {
+                m.voltage_limit = persisted_v_lim;
+            }
+            if persisted_vel_lim.is_finite() && persisted_vel_lim > 0.0 {
+                m.velocity_limit = persisted_vel_lim;
+            }
+            if persisted_bus_hz > 0 {
+                m.sensor_bus_freq_hz = persisted_bus_hz;
+            }
+            m.sensor_range = persisted_range;
+            m.sensor_averaging = persisted_avg;
+            m.sensor_crc_enable = persisted_crc;
+        }
+    }
+
+    SHARED_CONTROL_TABLE.lock(|ct| *ct.borrow_mut() = boot_table);
+    GLOBAL_STORAGE.lock(|gs| *gs.borrow_mut() = Some(storage));
+    SHARED_DC.lock(|dc| {
+        let mut dc = dc.borrow_mut();
+        dc.motors = initial_motors;
+        dc.kin = boot_kin;
+        dc.coupling_mask = clamp_coupling_mask(boot_kin.coupling_mask);
+        for i in 0..N_MOTORS.min(4) {
+            dc.sensor_map[i] = boot_kin.sensor_map[i];
+        }
+        if blank_nvm {
+            for (idx, joint) in crate::bsp::KINEMATICS_JOINTS.iter().take(N_MOTORS).enumerate() {
+                dc.joint_names[idx] = joint.name;
+            }
+        }
+    });
+
+    (active_node_id, initial_motors)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn init_board_and_motors(
+    leds: crate::bsp::embassy_bsp::StatusLedPeripherals,
+    gd: crate::bsp::embassy_bsp::DcMotorDriverPeripherals,
+    vbus_adc: crate::bsp::embassy_bsp::VbusAdcPeripherals,
+    sbus: crate::bsp::embassy_bsp::SensorBusPeripherals,
+    initial_motors: &[SharedServoState; N_MOTORS],
+    boot_start: Instant,
+) -> (
+    &'static mut [DCMotorType; N_MOTORS],
+    Stm32I2cBusControl,
+    Option<Output<'static>>,
+    Option<Output<'static>>,
+    bool,
+    Stm32AdcPin,
+) {
+    let (led_r, mut led_b) = crate::bsp::embassy_bsp::take_status_led_pair!(leds);
+
+    let (mut drivers, adc_pins) =
+        crate::bsp::embassy_bsp::build_dc_drivers!(gd, crate::bsp::PWM_FREQUENCY_HZ);
+    for drv in drivers.iter_mut() {
+        drv.set_pwm(0.0);
+    }
+    CLOCK.delay_ms(10);
+
+    let adc1 = Adc::new_blocking(vbus_adc.adc, embassy_stm32::adc::Config::default());
+    GLOBAL_ADC.lock(|cell| {
+        *cell.borrow_mut() = Some(adc1);
+    });
+
+    let vsens_pin = Stm32AdcPin::new(
+        crate::bsp::embassy_bsp::BspAdcPin::Vsens(vbus_adc.pin),
+        SampleTime::Cycles65,
+    );
+
+    let ripropi_ohms = crate::bsp::CURRENT_SENSE_RIPROPI_OHMS.unwrap_or(1000.0);
+    let mut adc_pin_opts = adc_pins.map(|opt| opt);
+    let mut current_senses: [Option<DcCurrentSense>; N_MOTORS] = core::array::from_fn(|i| {
+        let cs = if let Some(pin) = adc_pin_opts[i].take() {
+            let mut mirror = CurrentMirrorSense::new(
+                Stm32AdcPin::new(pin, SampleTime::Cycles65),
+                200.0,
+                ripropi_ohms,
+                3.3,
+                12,
+            );
+            barefoc_stm32::feed_iwdg();
+            mirror.calibrate_offsets_rounds(&CLOCK, 200);
+            DcCurrentSense::Mirror(mirror)
+        } else {
+            DcCurrentSense::Dummy(DummyCurrentSense::new())
+        };
+        Some(cs)
+    });
+
+    // Sensor I2C Bus Probe & TMAG5273 Discovery
+    let mut i2c_cfg = I2cConfig::default();
+    i2c_cfg.frequency = Hertz(400_000);
+    let mut i2c1 = I2c::new_blocking(sbus.bus, sbus.scl, sbus.sda, i2c_cfg);
+    let mut i2c1_bus = Stm32I2cBusControl::new(
+        crate::bsp::embassy_bsp::SENSOR_BUS_PAC,
+        crate::bsp::SYSTEM_CLOCK_HZ,
+        400_000,
+    );
+    let _ = i2c1_bus.recover_bus();
+
+    let mut detected_tmags: [(u8, DeviceVariant); N_SENSORS] =
+        [(0u8, DeviceVariant::A1); N_SENSORS];
+    let mut detected_count: usize = 0;
+
+    for _attempt in 0..3 {
+        detected_count = 0;
+        for &addr in crate::bsp::SENSOR_CANDIDATE_ADDRS {
+            if detected_count >= N_SENSORS {
+                break;
+            }
+            let mut mfr_id = [0u8; 2];
+            if i2c1.blocking_write_read(addr, &[0x0E], &mut mfr_id).is_ok()
+                && u16::from_le_bytes(mfr_id) == 0x5449
+            {
+                let mut dev_id = [0u8; 1];
+                let variant = if i2c1.blocking_write_read(addr, &[0x0F], &mut dev_id).is_ok() {
+                    match dev_id[0] & 0x03 {
+                        1 => DeviceVariant::B1,
+                        2 => DeviceVariant::C1,
+                        3 => DeviceVariant::D1,
+                        _ => DeviceVariant::A1,
+                    }
+                } else {
+                    DeviceVariant::A1
+                };
+                detected_tmags[detected_count] = (addr, variant);
+                detected_count += 1;
+            }
+        }
+        if detected_count > 0 {
+            break;
+        }
+    }
+    TMAG_DETECTED.store(detected_count > 0, Ordering::Relaxed);
+
+    embassy_time::block_for(Duration::from_millis(1));
+    let probed_max_hz = if detected_count > 0 {
+        i2c1_bus.probe_max_frequency_hz(
+            &[1_000_000, 800_000, 400_000, 200_000, 100_000, 50_000],
+            50_000,
+            |_hz| {
+                detected_tmags[..detected_count].iter().all(|&(addr, _)| {
+                    let mut ok_cnt = 0u32;
+                    for _ in 0..20 {
+                        let mut buf = [0u8; 2];
+                        if i2c1.blocking_write_read(addr, &[0x19], &mut buf).is_ok() {
+                            ok_cnt += 1;
+                        }
+                    }
+                    ok_cnt == 20
+                })
+            },
+        )
+    } else {
+        50_000
+    };
+    let desired_hz = initial_motors[0].sensor_bus_freq_hz;
+    let best_i2c1_hz = if desired_hz > 0 {
+        core::cmp::min(desired_hz, probed_max_hz)
+    } else {
+        probed_max_hz
+    };
+    let _ = i2c1_bus.set_bus_frequency_hz(best_i2c1_hz);
+    SHARED_DC.lock(|dc| {
+        dc.borrow_mut().motors[0].sensor_bus_freq_hz = best_i2c1_hz;
+    });
+
+    // SAFETY: `SENSOR_I2C_BUS` is initialized once here before any `SharedI2cDevice` is created.
+    let shared_i2c: &'static RefCell<I2c<'static, Blocking, Master>> = unsafe {
+        let ptr = (*core::ptr::addr_of_mut!(SENSOR_I2C_BUS)).as_mut_ptr();
+        ptr.write(RefCell::new(i2c1));
+        &*ptr
+    };
+
+    let mut slot_sensors: [Option<MotorSensorType>; N_SENSORS] = core::array::from_fn(|_| None);
+    for slot_idx in 0..detected_count {
+        let (addr, variant) = detected_tmags[slot_idx];
+        let motor_idx = crate::bsp::SENSOR_SLOTS
+            .get(slot_idx)
+            .map(|s| (s.motor as usize).min(N_MOTORS - 1))
+            .unwrap_or(slot_idx.min(N_MOTORS - 1));
+        let init_range = if initial_motors[motor_idx].sensor_range == 0 {
+            Range::Low
+        } else {
+            Range::High
+        };
+        let init_avg =
+            tmag_rs::ConversionAverage::try_from(initial_motors[motor_idx].sensor_averaging)
+                .unwrap_or(tmag_rs::ConversionAverage::Avg1x);
+        let init_crc = initial_motors[motor_idx].sensor_crc_enable != 0;
+
+        if let Ok(dev) = Tmag5273::builder(crate::hal::SharedI2cDevice::new(shared_i2c), addr)
+            .variant(variant)
+            .operating_mode(OperatingMode::ContinuousMeasure)
+            .channels(MagneticChannel::XYZ)
+            .angle_enabled(AngleEnable::XY)
+            .xy_range(init_range)
+            .z_range(init_range)
+            .averaging(init_avg)
+            .crc_enabled(init_crc)
+            .build()
+        {
+            slot_sensors[slot_idx] = Some(DcSensor::Tmag(Tmag5273Sensor::new(dev)));
+        }
+    }
+
+    let sensor_map = SHARED_DC.lock(|dc| dc.borrow().sensor_map);
+    let mut has_sensor = false;
+    let mut drivers_opt = drivers.map(Some);
+
+    let motors_arr: [DCMotorType; N_MOTORS] = core::array::from_fn(|i| {
+        let slot = sensor_map.get(i).copied().unwrap_or(i as u8) as usize;
+        let (sensor, mot_has_sensor) = if slot < N_SENSORS {
+            if let Some(s) = slot_sensors[slot].take() {
+                (s, true)
+            } else {
+                (DcSensor::Fallback(DummySensor::new()), false)
+            }
+        } else {
+            (DcSensor::Fallback(DummySensor::new()), false)
+        };
+        has_sensor |= mot_has_sensor;
+
+        let drv = drivers_opt[i].take().expect("DcChannelDriver");
+        let cs = current_senses[i].take().expect("DcCurrentSense");
+
+        let mut mot = DCMotor::new(&CLOCK);
+        mot.link_driver(drv);
+        mot.link_sensor(sensor);
+        mot.link_current_sense(cs);
+        mot.sensor_direction = Direction::CCW;
+        mot.current_limit = initial_motors[i].current_limit;
+        mot.controller = if mot_has_sensor {
+            MotionControlType::angle
+        } else {
+            MotionControlType::velocity_openloop
+        };
+        mot.torque_controller = TorqueControlType::voltage;
+        mot.P_angle.set_p(initial_motors[i].p_angle);
+        mot.PID_velocity.set_p(initial_motors[i].pid_vel_p);
+        mot.PID_velocity.set_i(initial_motors[i].pid_vel_i);
+        mot.PID_velocity.set_d(initial_motors[i].pid_vel_d);
+        mot.voltage_limit = initial_motors[i].voltage_limit;
+        mot.velocity_limit = initial_motors[i].velocity_limit;
+        let _ = mot.init();
+        let ang = mot.shaft_angle();
+        mot.target = ang;
+        mot.disable();
+        mot
+    });
+
+    SHARED_DC.lock(|dc| {
+        let mut dc = dc.borrow_mut();
+        for i in 0..N_MOTORS {
+            let ang = motors_arr[i].shaft_angle();
+            dc.motors[i].enabled = false;
+            dc.motors[i].target = ang;
+            dc.motors[i].current_angle = ang;
+            dc.joint_targets[i] = ang;
+            dc.joint_angles[i] = ang;
+        }
+    });
+    RW_SYNC_NEEDED.store(true, Ordering::Release);
+
+    let ang0 = motors_arr[0].shaft_angle();
+    SHARED_CONTROL_TABLE.lock(|ct| {
+        let mut table = ct.borrow_mut();
+        table.write_f32(REG_GOAL_POSITION, ang0);
+        table.write_f32(REG_PRESENT_POSITION, ang0);
+    });
+
+    if let Some(ref mut lb) = led_b {
+        lb.set_high();
+    }
+    let elapsed_ms = Instant::now()
+        .checked_duration_since(boot_start)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    rprintln!("Boot complete: {} motors initialized ({} ms).", N_MOTORS, elapsed_ms);
+
+    let motors_ref = unsafe {
+        let ptr = (*core::ptr::addr_of_mut!(MOTORS_STORE)).as_mut_ptr();
+        ptr.write(motors_arr);
+        &mut *ptr
+    };
+    (motors_ref, i2c1_bus, led_b, led_r, has_sensor, vsens_pin)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn motor_task(
+    motors: &'static mut [DCMotorType; N_MOTORS],
+    mut i2c1_bus: Stm32I2cBusControl,
+    mut led_b: Option<Output<'static>>,
+    mut led_r: Option<Output<'static>>,
+    has_sensor: bool,
+    mut down: DownChannel,
+    mut uart: Option<Uart<'static, Blocking>>,
+    mut vsens_pin: Stm32AdcPin,
+) {
+    TMAG_DETECTED.store(has_sensor, Ordering::Relaxed);
+    let mut ticker = Ticker::every(Duration::from_millis(1));
+    let mut loop_count: u32 = 0;
+    let mut active_pwm_freq_hz: u32 = crate::bsp::PWM_FREQUENCY_HZ;
+
+    let mut supervisors: [SafetySupervisor; N_MOTORS] = SHARED_CONTROL_TABLE.lock(|ct| {
+        let mut cfg = SafetyConfig::from_control_table(&ct.borrow());
+        cfg.max_angle_jump_rad = 1.5;
+        cfg.max_enable_step_rad = 0.5;
+        cfg.runaway_timeout_ms = 150;
+        core::array::from_fn(|_| SafetySupervisor::new(cfg))
+    });
+    let mut calibrators: [AutonomousCalibrator; N_MOTORS] =
+        core::array::from_fn(|_| AutonomousCalibrator::new(CalibrationConfig::default()));
+    let mut last_bus_voltage: f32 = crate::bsp::DEFAULT_VOLTAGE_LIMIT;
+    let mut last_mcu_temp: f32 = 25.0;
+    let mut last_currents_a: [f32; N_MOTORS] = [0.0; N_MOTORS];
+
+    let assembly = unsafe {
+        let ptr = (*core::ptr::addr_of_mut!(ASSEMBLY_STORE)).as_mut_ptr();
+        ptr.write(ActuatorAssembly::<N_MOTORS, N_SENSORS>::new().with_downsample(10));
+        let asm_ref = &mut *ptr;
+        let boot_mask = SHARED_DC.lock(|s| s.borrow().coupling_mask);
+        asm_ref.set_coupling_mask(boot_mask);
+        for (idx, name) in SHARED_DC.lock(|s| s.borrow().joint_names).iter().enumerate() {
+            if !name.is_empty() {
+                asm_ref.set_joint_name(idx, name);
+            }
+        }
+        asm_ref
+    };
+
+    for i in 0..N_MOTORS {
+        let ang = motors[i].shaft_angle();
+        motors[i].target = ang;
+        assembly.set_joint_target(i, ang);
+        if i < N_SENSORS {
+            assembly.set_sensor_state(i, ang, 0.0);
+        }
+    }
+
+    let mut lpf_currents: [LowPassFilter<EmbassyClock>; N_MOTORS] =
+        core::array::from_fn(|_| LowPassFilter::new(0.015, 0.001, &CLOCK));
+
+    let commander = unsafe {
+        let ptr = (*core::ptr::addr_of_mut!(COMMANDER_STORE)).as_mut_ptr();
+        ptr.write(CommanderNAxis::<N_MOTORS, EmbassyClock>::new_with_clock(&CLOCK));
+        &mut *ptr
+    };
+
+    let mut rtt_buf = [0u8; 64];
+    let mut rtt_line: heapless::Vec<u8, 64> = heapless::Vec::new();
+    let mut last_sensor_bus_freq_hz: u32 = i2c1_bus.bus_frequency_hz();
+    let mut last_sensor_cfg: SensorConfig = SHARED_DC.lock(|s| {
+        let m0 = s.borrow().motors[0];
+        SensorConfig {
+            range: m0.sensor_range,
+            averaging: m0.sensor_averaging,
+            power_mode: 0,
+            crc_enabled: m0.sensor_crc_enable != 0,
+            glitch_filter: false,
+        }
+    });
+
+    let mut last_kin: KinematicsFlashConfig = SHARED_DC.lock(|s| s.borrow().kin);
+    let mut _dyn_tx: DynamicTransmission<MAX_FLASH_LUT_POINTS> =
+        build_dynamic_transmission(&last_kin);
+    let mut last_table_coupling = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().coupling_mask());
+
+    rprintln!(
+        "{} DC motor task started at 1 kHz ({} motors, {} sensors, {} joints).",
+        crate::bsp::BOARD_NAME,
+        N_MOTORS,
+        N_SENSORS,
+        crate::bsp::N_JOINTS
+    );
+
+    loop {
+        ticker.next().await;
+        if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
+            barefoc_stm32::feed_iwdg();
+        }
+        loop_count = loop_count.wrapping_add(1);
+
+        if !BOOT_GUARD_CLEARED.load(Ordering::Relaxed)
+            && loop_count >= 50
+            && (I3C_TARGET_ALIVE.load(Ordering::Relaxed) || !cfg!(bus_i3c))
+            && I3C2_BUS_HEALTHY.load(Ordering::Relaxed)
+        {
+            barefoc_stm32::clear_boot_loop_guard();
+            BOOT_GUARD_CLEARED.store(true, Ordering::Relaxed);
+        }
+
+        let table_coupling = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().coupling_mask());
+        if table_coupling != last_table_coupling {
+            let accepted = clamp_coupling_mask(table_coupling);
+            SHARED_DC.lock(|dc| {
+                let mut s = dc.borrow_mut();
+                s.coupling_mask = accepted;
+                s.kin.coupling_mask = accepted;
+            });
+        }
+        last_table_coupling = table_coupling;
+
+        let (coupling_mask, sensor_map, kin, joint_targets, motor_states) = SHARED_DC.lock(|s| {
+            let s = s.borrow();
+            (s.coupling_mask, s.sensor_map, s.kin, s.joint_targets, s.motors)
+        });
+
+        if assembly.coupling_mask() != coupling_mask {
+            assembly.set_coupling_mask(coupling_mask);
+            rprintln!("Assembly coupling mask updated to 0x{:02X}", coupling_mask);
+        }
+        if kin != last_kin {
+            last_kin = kin;
+            _dyn_tx = build_dynamic_transmission(&kin);
+            assembly.outer_downsample = (kin.outer_downsample as u32).max(1);
+            if let Some(j0) = assembly.joints.get_mut(0) {
+                j0.gear_ratio = kin.gear_ratio;
+                j0.backlash = kin.backlash_delta;
+                j0.pid_p = kin.outer_pid_alpha[0];
+                j0.pid_i = kin.outer_pid_alpha[1];
+                j0.pid_d = kin.outer_pid_alpha[2];
+            }
+            if let Some(j1) = assembly.joints.get_mut(1) {
+                j1.pid_p = kin.outer_pid_beta[0];
+                j1.pid_i = kin.outer_pid_beta[1];
+                j1.pid_d = kin.outer_pid_beta[2];
+            }
+        }
+
+        let target_freq_hz = motor_states[0].sensor_bus_freq_hz;
+        if target_freq_hz != last_sensor_bus_freq_hz && target_freq_hz > 0 {
+            if let Ok(applied) = i2c1_bus.set_bus_frequency_hz(target_freq_hz) {
+                last_sensor_bus_freq_hz = applied;
+            }
+        }
+        let target_sensor_cfg = SensorConfig {
+            range: motor_states[0].sensor_range,
+            averaging: motor_states[0].sensor_averaging,
+            power_mode: 0,
+            crc_enabled: motor_states[0].sensor_crc_enable != 0,
+            glitch_filter: false,
+        };
+        if target_sensor_cfg != last_sensor_cfg {
+            if let Some(DcSensor::Tmag(ref mut tmag)) = motors[0].sensor_mut() {
+                if tmag.apply_sensor_config(target_sensor_cfg).is_ok() {
+                    last_sensor_cfg = target_sensor_cfg;
+                }
+            } else {
+                last_sensor_cfg = target_sensor_cfg;
+            }
+        }
+
+        let mut clamped_targets = [0.0f32; N_MOTORS];
+        let mut safety_faults = [0u16; N_MOTORS];
+        for i in 0..N_MOTORS {
+            let s = &motor_states[i];
+
+            if s.calib_cmd == 1 {
+                SHARED_DC.lock(|dc| dc.borrow_mut().motors[i].calib_cmd = 0);
+                let mut wrapped_mot = AssemblyDCMotor(&mut motors[i]);
+                if let Ok((min_p, max_p)) = calibrators[i].discover_limits(&mut wrapped_mot, &CLOCK)
+                {
+                    SHARED_DC.lock(|dc| {
+                        let mut dc = dc.borrow_mut();
+                        dc.motors[i].min_position_limit = min_p;
+                        dc.motors[i].max_position_limit = max_p;
+                    });
+                    SHARED_CONTROL_TABLE.lock(|ct| {
+                        let mut table = ct.borrow_mut();
+                        table.write_f32(REG_MIN_POSITION_LIMIT, min_p);
+                        table.write_f32(REG_MAX_POSITION_LIMIT, max_p);
+                    });
+                    SAVE_CONFIG_REQUESTED.store(true, Ordering::Relaxed);
+                }
+            }
+
+            let mot = &mut motors[i];
+            if s.enabled && mot.enabled == 0 {
+                supervisors[i].clear_faults();
+                SHARED_CONTROL_TABLE.lock(|ct| {
+                    let mut table = ct.borrow_mut();
+                    let cur = table.hardware_error_status();
+                    table.set_hardware_error_status(cur & error_flags::FLASH_CORRUPT);
+                });
+                mot.enable();
+            } else if !s.enabled && mot.enabled != 0 {
+                mot.disable();
+            }
+
+            mot.velocity_limit = s.velocity_limit;
+            mot.P_angle.set_p(s.p_angle);
+            mot.PID_velocity.set_p(s.pid_vel_p);
+            mot.PID_velocity.set_i(s.pid_vel_i);
+            mot.PID_velocity.set_d(s.pid_vel_d);
+
+            match s.controller_mode {
+                0 => mot.controller = MotionControlType::angle,
+                1 => mot.controller = MotionControlType::velocity_openloop,
+                2 => mot.controller = MotionControlType::torque,
+                3 => mot.controller = MotionControlType::velocity,
+                _ => {}
+            }
+
+            {
+                let cfg = supervisors[i].config_mut();
+                cfg.min_position = s.min_position_limit;
+                cfg.max_position = s.max_position_limit;
+                cfg.velocity_limit = s.velocity_limit;
+                cfg.voltage_limit = s.voltage_limit;
+                cfg.i_peak_max = s.current_limit;
+                cfg.i_cont = s.current_limit * 0.6;
+                cfg.stall_timeout_ms = s.stall_timeout_ms;
+            }
+
+            if i == 0 {
+                if let Some(DcSensor::Tmag(ref tmag)) = mot.sensor() {
+                    if tmag.consecutive_errors() >= 3 {
+                        let _ = i2c1_bus.recover_bus();
+                    }
+                }
+            }
+            let sensor_status = mot
+                .sensor()
+                .map(|sens| sens.status())
+                .unwrap_or(SensorStatus::Ok);
+            let safety_out = supervisors[i].evaluate(&SafetyInput {
+                dt_us: 1000,
+                enabled: mot.enabled != 0,
+                control_mode: mot.controller,
+                target: s.target,
+                angle: mot.shaft_angle(),
+                velocity: mot.shaft_velocity(),
+                applied_voltage: mot.voltage.q,
+                current_a: last_currents_a[i],
+                bus_voltage: last_bus_voltage,
+                temps: ThermalReadings {
+                    mcu: last_mcu_temp,
+                    ..ThermalReadings::unequipped()
+                },
+                sensor_status,
+                driver_fault: false,
+                comm_age_ms: 0,
+                stepper_error_rad: None,
+            });
+
+            mot.voltage_limit = safety_out.effective_voltage_limit;
+            clamped_targets[i] = safety_out.clamped_target;
+            safety_faults[i] = safety_out.fault_flags;
+
+            if safety_out.disarm && mot.enabled != 0 {
+                mot.disable();
+                SHARED_DC.lock(|dc| {
+                    dc.borrow_mut().motors[i].enabled = false;
+                    dc.borrow_mut().motors[i].hardware_error_status = safety_out.fault_flags;
+                });
+                SHARED_CONTROL_TABLE.lock(|ct| {
+                    ct.borrow_mut().set_error_flag(safety_out.fault_flags);
+                });
+            }
+
+            assembly.set_joint_target(i, joint_targets[i]);
+            assembly.set_sensor_mapping(i, (sensor_map[i] as usize).min(N_SENSORS - 1));
+        }
+
+        for i in 0..N_MOTORS {
+            let (angle, vel) = if let Some(s) = motors[i].sensor_mut() {
+                (s.get_angle(), s.get_velocity())
+            } else {
+                (0.0, 0.0)
+            };
+            if i < N_SENSORS {
+                assembly.set_sensor_state(i, angle, vel);
+            }
+        }
+
+        {
+            let mut wrapped: [AssemblyDCMotor<'_>; N_MOTORS] = motors.each_mut().map(AssemblyDCMotor);
+            if assembly.coupling_mask() == 0 {
+                for i in 0..N_MOTORS {
+                    wrapped[i].move_motor(clamped_targets[i], &CLOCK);
+                }
+            } else {
+                assembly.step_motors(&mut wrapped, &CLOCK);
+            }
+        }
+
+        let mut measured_currents = [0.0f32; N_MOTORS];
+        let mut shaft_angles = [0.0f32; N_MOTORS];
+        let mut shaft_vels = [0.0f32; N_MOTORS];
+        let mut statuses = [0u8; N_MOTORS];
+
+        for i in 0..N_MOTORS {
+            let shaft_ang = motors[i].shaft_angle();
+            let shaft_vel = motors[i].shaft_velocity();
+            let raw_ma = motors[i]
+                .current_sense_mut()
+                .map(|cs| cs.get_current_magnitude() * 1000.0)
+                .unwrap_or(0.0);
+            let cur_ma = lpf_currents[i].update(raw_ma, &CLOCK);
+            let stat = motors[i].motor_status as u8;
+
+            if cur_ma > 600.0 && motors[i].enabled != 0 {
+                rprintln!(
+                    "EMERGENCY OVERCURRENT TRIP ON MOTOR {}! I={:.1} mA > 600 mA. Coasting.",
+                    i,
+                    cur_ma
+                );
+                motors[i].disable();
+                SHARED_DC.lock(|dc| {
+                    dc.borrow_mut().motors[i].enabled = false;
+                });
+                SHARED_CONTROL_TABLE.lock(|ct| {
+                    ct.borrow_mut().set_error_flag(error_flags::OVERCURRENT);
+                });
+            }
+
+            measured_currents[i] = cur_ma;
+            shaft_angles[i] = shaft_ang;
+            shaft_vels[i] = shaft_vel;
+            statuses[i] = stat;
+        }
+
+        let raw_vsens = vsens_pin.read() as f32;
+        let bus_voltage = (raw_vsens * 3.3 / 4095.0) * crate::bsp::VBUS_DIVIDER_SCALE;
+        let mcu_temp = read_internal_temperature();
+        last_bus_voltage = bus_voltage;
+        last_mcu_temp = mcu_temp;
+        for i in 0..N_MOTORS {
+            last_currents_a[i] = measured_currents[i] / 1000.0;
+        }
+        let max_current_a = measured_currents.iter().cloned().fold(0.0f32, f32::max) / 1000.0;
+
+        SHARED_CONTROL_TABLE.lock(|ct| {
+            let mut table = ct.borrow_mut();
+
+            let (dc_motors, dc_coupling, dc_selected) = SHARED_DC.lock(|dc| {
+                let s = dc.borrow();
+                (s.motors, s.coupling_mask, s.selected_motor as usize)
+            });
+
+            let sel = if dc_selected < N_MOTORS { dc_selected } else { 0 };
+            table.set_coupling_mask(clamp_coupling_mask(dc_coupling));
+            last_table_coupling = table.coupling_mask();
+            table.write_f32(REG_POS_P_GAIN, dc_motors[sel].p_angle);
+            table.write_f32(REG_VEL_P_GAIN, dc_motors[sel].pid_vel_p);
+            table.write_f32(REG_VEL_I_GAIN, dc_motors[sel].pid_vel_i);
+            table.write_f32(REG_VEL_D_GAIN, dc_motors[sel].pid_vel_d);
+            table.write_f32(REG_VOLTAGE_LIMIT, dc_motors[sel].voltage_limit);
+            table.write_f32(REG_VELOCITY_LIMIT, dc_motors[sel].velocity_limit);
+            table.set_motor_homing_offset(0, dc_motors[0].current_angle);
+            table.set_sensor_bus_freq_hz(dc_motors[0].sensor_bus_freq_hz);
+            table.set_sensor_range(dc_motors[0].sensor_range);
+            table.set_sensor_averaging(dc_motors[0].sensor_averaging);
+            table.set_sensor_crc_enable(dc_motors[0].sensor_crc_enable != 0);
+
+            let desired_pwm_hz = table.pwm_frequency_hz();
+            if desired_pwm_hz != active_pwm_freq_hz {
+                let any_armed = motors.iter().any(|m| m.enabled != 0);
+                if any_armed {
+                    table.write_u32(
+                        barefoc_core::control_table::REG_PWM_FREQUENCY_HZ,
+                        active_pwm_freq_hz,
+                    );
+                } else {
+                    active_pwm_freq_hz = desired_pwm_hz;
+                    crate::bsp::embassy_bsp::set_dc_pwm_frequency_hz!(active_pwm_freq_hz);
+                    for m in motors.iter_mut() {
+                        if let Some(drv) = m.driver_mut() {
+                            drv.params_mut().pwm_frequency = active_pwm_freq_hz;
+                        }
+                    }
+                }
+            }
+
+            table.evaluate_errors(max_current_a, bus_voltage, mcu_temp);
+            table.enforce_limits();
+
+            table.write_f32(REG_PRESENT_BUS_VOLTAGE, bus_voltage);
+            table.write_f32(REG_PRESENT_TEMPERATURE, mcu_temp);
+            table.write_f32(REG_PRESENT_CURRENT, max_current_a);
+            table.write_f32(REG_PRESENT_POSITION, shaft_angles[0]);
+            table.write_f32(REG_PRESENT_VELOCITY, shaft_vels[0]);
+
+            let save_req = SAVE_CONFIG_REQUESTED.swap(false, Ordering::Relaxed);
+            if save_req || table.read_u8(REG_SAVE_CONFIG_CMD) == CMD_SAVE_CONFIG {
+                table.write_u8(REG_SAVE_CONFIG_CMD, 0);
+                let mut kin_snap = SHARED_DC.lock(|dc| {
+                    let s = dc.borrow();
+                    let mut k = s.kin;
+                    for i in 0..N_MOTORS.min(4) {
+                        k.sensor_map[i] = s.sensor_map[i];
+                    }
+                    k
+                });
+                kin_snap.coupling_mask = assembly.coupling_mask();
+                table.set_node_id(ACTIVE_NODE_ID.load(Ordering::Relaxed));
+                GLOBAL_STORAGE.lock(|gs| {
+                    if let Some(ref mut st) = *gs.borrow_mut() {
+                        let _ = st.save_config_v2(&table, &kin_snap);
+                    }
+                });
+                rprintln!("Flash v2 configuration saved to Bank 2 sectors.");
+            }
+
+            if table.read_u8(REG_REBOOT_CMD) == CMD_REBOOT_BOOTLOADER {
+                table.write_u8(REG_REBOOT_CMD, 0);
+                for m in motors.iter_mut() {
+                    m.disable();
+                }
+                let active_node_id = table.node_id();
+                let mb = SoftResetMailbox::new(REQUEST_CANBOOT, active_node_id, 1);
+                unsafe { write_soft_reset_mailbox(&mb) };
+                barefoc_stm32::clear_boot_loop_guard();
+                barefoc_stm32::bootloader::enter_bareboot(
+                    barefoc_stm32::bootloader::default_target(),
+                );
+            }
+
+            if let Some(ref mut lr) = led_r {
+                if table.hardware_error_status() != 0 {
+                    lr.set_low();
+                } else {
+                    lr.set_high();
+                }
+            }
+        });
+
+        let ct_err = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().hardware_error_status());
+        SHARED_DC.lock(|dc| {
+            let mut dc = dc.borrow_mut();
+            for i in 0..N_MOTORS {
+                dc.motors[i].current_angle = shaft_angles[i];
+                dc.motors[i].current_velocity = shaft_vels[i];
+                dc.motors[i].current_ma = measured_currents[i];
+                dc.motors[i].status = statuses[i];
+                dc.motors[i].sensor_fault_status = statuses[i];
+                dc.motors[i].bus_voltage = bus_voltage;
+                dc.motors[i].temperature_c = mcu_temp;
+                dc.motors[i].hardware_error_status = ct_err | safety_faults[i];
+                dc.joint_angles[i] = assembly.joint_angle(i);
+                dc.joint_velocities[i] = assembly.joint_velocity(i);
+            }
+        });
+
+        if loop_count % 10 == 0 {
+            let count = down.read(&mut rtt_buf);
+            for &b in &rtt_buf[..count] {
+                if b == b'\r' || b == b'\n' {
+                    if !rtt_line.is_empty() {
+                        if let Ok(cmd_str) = core::str::from_utf8(&rtt_line) {
+                            handle_unified_command(cmd_str.trim(), commander, assembly);
+                        }
+                        rtt_line.clear();
+                    }
+                } else if rtt_line.push(b).is_err() {
+                    rtt_line.clear();
+                }
+            }
+
+            if let Some(ref mut _u) = uart {
+                let regs = embassy_stm32::pac::USART1;
+                while regs.isr().read().rxne() {
+                    let b = (regs.rdr().read().dr() & 0xFF) as u8;
+                    if b == b'\r' || b == b'\n' {
+                        if !rtt_line.is_empty() {
+                            if let Ok(cmd_str) = core::str::from_utf8(&rtt_line) {
+                                handle_unified_command(cmd_str.trim(), commander, assembly);
+                            }
+                            rtt_line.clear();
+                        }
+                    } else if rtt_line.push(b).is_err() {
+                        rtt_line.clear();
+                    }
+                }
+            }
+        }
+
+        let any_enabled = motors.iter().any(|m| m.enabled != 0);
+        let log_interval = if any_enabled { 100 } else { 500 };
+        if loop_count % log_interval == 0 {
+            if TMAG_DETECTED.load(Ordering::Relaxed) {
+                if let Some(ref mut lb) = led_b {
+                    lb.set_low();
+                }
+                if let Some(ref mut lr) = led_r {
+                    lr.set_high();
+                }
+            } else {
+                if let Some(ref mut lr) = led_r {
+                    lr.toggle();
+                }
+                if let Some(ref mut lb) = led_b {
+                    lb.set_high();
+                }
+            }
+
+            let sel = SHARED_DC.lock(|s| s.borrow().selected_motor as usize).min(N_MOTORS - 1);
+            let coupling_mask = assembly.coupling_mask();
+
+            rprintln!(
+                "[mask=0x{:02X}] Mot {}: tgt={:.2} | ang={:.2} ({:.1} deg) | vel={:.1} | I={:.1} mA | en={}",
+                coupling_mask,
+                sel,
+                motor_states[sel].target,
+                shaft_angles[sel],
+                shaft_angles[sel] * 180.0 / core::f32::consts::PI,
+                shaft_vels[sel],
+                measured_currents[sel],
+                if motors[sel].enabled != 0 { 1 } else { 0 }
+            );
+        }
+    }
+}
+
+pub async fn run(_spawner: Spawner) {
+    unsafe { cortex_m::interrupt::enable() };
+    let channels = rtt_target::rtt_init! {
+        up: {
+            0: {
+                size: 2048,
+                mode: rtt_target::ChannelMode::NoBlockTrim,
+                name: "Terminal"
+            }
+        }
+        down: {
+            0: {
+                size: 128,
+                mode: rtt_target::ChannelMode::NoBlockTrim,
+                name: "Terminal"
+            }
+        }
+    };
+    rtt_target::set_print_channel(channels.up.0);
+    let rtt_down = channels.down.0;
+
+    rprintln!(
+        "{} DC Runner ({} motors, {} sensors, {} joints)",
+        crate::bsp::BOARD_NAME,
+        N_MOTORS,
+        N_SENSORS,
+        crate::bsp::N_JOINTS
+    );
+
+    let mut config = embassy_stm32::Config::default();
+    config.rcc.hsi = Some(embassy_stm32::rcc::HSIPrescaler::Div1);
+    config.rcc.sys = embassy_stm32::rcc::Sysclk::Hsi;
+    config.rcc.voltage_scale = embassy_stm32::rcc::VoltageScale::Scale3;
+    let mut p = embassy_stm32::init(config);
+    crate::bsp::embassy_bsp::apply_initial_pins!(p);
+    let boot_start = Instant::now();
+
+    embassy_stm32::pac::DBGMCU.cr().modify(|w| {
+        w.set_stop(true);
+        w.set_standby(true);
+    });
+    unsafe {
+        let dbgmcu_cr = 0x4402_4004 as *mut u32;
+        core::ptr::write_volatile(dbgmcu_cr, core::ptr::read_volatile(dbgmcu_cr) | 0x07);
+        let dbgmcu_apb1lfzr = 0x4402_4008 as *mut u32;
+        core::ptr::write_volatile(
+            dbgmcu_apb1lfzr,
+            core::ptr::read_volatile(dbgmcu_apb1lfzr) | (1 << 11) | (1 << 12),
+        );
+    }
+
+    let uart: Option<Uart<'static, Blocking>> = None;
+
+    let mailbox = unsafe { read_soft_reset_mailbox() };
+    let (dynamic_node_id, mailbox_valid) = match mailbox {
+        Some(mb) => (mb.dynamic_node_id, true),
+        None => (0, false),
+    };
+
+    let (active_node_id, initial_motors) =
+        load_boot_config(p.FLASH, dynamic_node_id, mailbox_valid);
+
+    #[cfg(bus_i3c)]
+    {
+        use embassy_stm32::interrupt::{self, InterruptExt, Priority};
+        let _comm = crate::bsp::embassy_bsp::take_comm_peripherals!(p);
+        let target_node_id = if (0x08..=0x77).contains(&active_node_id) {
+            active_node_id
+        } else {
+            DEFAULT_COMM_ADDRESS
+        };
+        barefoc_stm32::set_active_dynamic_node_id(target_node_id);
+        barefoc_stm32::set_active_bus_type(1);
+        comms::init_i3c_target(target_node_id, initial_motors);
+        unsafe {
+            (&*(&raw const comms::TARGET_STORE).cast::<comms::TargetType>()).unmask_irqs();
+            interrupt::I3C2_EV.set_priority(Priority::P1);
+            interrupt::I3C2_EV.enable();
+            interrupt::I3C2_ER.set_priority(Priority::P1);
+            interrupt::I3C2_ER.enable();
+        }
+        interrupt::TIM6.set_priority(Priority::P2);
+        let i2c_spawner = comms::I2C_TARGET_EXECUTOR.start(interrupt::TIM6);
+        i2c_spawner.spawn(comms::i3c_target_task().expect("Failed to create i3c target task token"));
+    }
+    #[cfg(not(bus_i3c))]
+    let _ = active_node_id;
+
+    Timer::after_millis(1).await;
+
+    let leds = crate::bsp::embassy_bsp::take_status_led_peripherals!(p);
+    let gd = crate::bsp::embassy_bsp::take_dc_motor_driver_peripherals!(p);
+    let vbus_adc = crate::bsp::embassy_bsp::take_vbus_adc_peripherals!(p);
+    let sbus = crate::bsp::embassy_bsp::take_sensor_bus_peripherals!(p);
+
+    let (motors_ref, i2c1_bus, led_b, led_r, has_sensor, vsens_pin) = init_board_and_motors(
+        leds,
+        gd,
+        vbus_adc,
+        sbus,
+        &initial_motors,
+        boot_start,
+    );
+    rprintln!("System running.");
+    motor_task(motors_ref, i2c1_bus, led_b, led_r, has_sensor, rtt_down, uart, vsens_pin).await;
+}

@@ -7,10 +7,12 @@
 #![allow(dead_code)]
 
 use barefoc_core::common::time::Clock;
+use barefoc_core::control_table::{ControlTable, SensorType};
 use barefoc_core::motor::dc::DummySensor;
 use barefoc_core::traits::sensor::{
     Sensor, SensorBase, SensorConfig, SensorConfigError, SensorRuntimeConfig, SensorStatus,
 };
+use barefoc_drivers::encoders::{As5047p, As5048a, As5600, GenericSsi};
 use mt6xxx_rs::{Config as Mt6701Config, Mt6701, SpiMode};
 use tmag_rs::barefoc::Tmag5273Sensor;
 use tmag_rs::{
@@ -73,6 +75,14 @@ pub enum UniversalSensor<I2C, SPI, C: Clock> {
     Tmag(Tmag5273Sensor<I2C>),
     /// MagnTek MT6701 14-bit magnetic encoder (SPI/SSI).
     Mt6701(Mt6701<SPI>),
+    /// ams AS5048A 14-bit magnetic encoder (SPI).
+    As5048a(As5048a<SPI>),
+    /// ams AS5047P 14-bit magnetic encoder (SPI).
+    As5047p(As5047p<SPI>),
+    /// ams AS5600 12-bit magnetic encoder (I2C).
+    As5600(As5600<I2C>),
+    /// Generic binary/Gray-code SSI encoder (SPI/SSI).
+    GenericSsi(GenericSsi<SPI>),
     /// Fallback dummy sensor when no physical sensor is detected.
     Fallback(DummySensor<C>),
 }
@@ -87,7 +97,12 @@ impl<I2C, SPI, C: Clock> UniversalSensor<I2C, SPI, C> {
     pub fn consecutive_errors(&self) -> u8 {
         match self {
             Self::Tmag(s) => s.consecutive_errors(),
-            Self::Mt6701(_) | Self::Fallback(_) => 0,
+            Self::Mt6701(_)
+            | Self::As5048a(_)
+            | Self::As5047p(_)
+            | Self::As5600(_)
+            | Self::GenericSsi(_)
+            | Self::Fallback(_) => 0,
         }
     }
 }
@@ -136,6 +151,16 @@ impl<I2C: embedded_hal::i2c::I2c, SPI, C: Clock> UniversalSensor<I2C, SPI, C> {
             .build()?;
         Ok(Self::Tmag(Tmag5273Sensor::new(dev)))
     }
+
+    /// Build an [`As5600`] I2C magnetic encoder wrapped in [`UniversalSensor`].
+    pub fn build_as5600(i2c: I2C, addr: u8) -> Self {
+        let dev = if addr == 0 {
+            As5600::new(i2c)
+        } else {
+            As5600::new_with_address(i2c, addr)
+        };
+        Self::As5600(dev)
+    }
 }
 
 impl<I2C, SPI: embedded_hal::spi::SpiDevice, C: Clock> UniversalSensor<I2C, SPI, C> {
@@ -150,6 +175,72 @@ impl<I2C, SPI: embedded_hal::spi::SpiDevice, C: Clock> UniversalSensor<I2C, SPI,
             },
         ))
     }
+
+    /// Build an [`As5048a`] SPI encoder wrapped in [`UniversalSensor`].
+    pub fn build_as5048a(spi: SPI) -> Self {
+        Self::As5048a(As5048a::new(spi))
+    }
+
+    /// Build an [`As5047p`] SPI encoder wrapped in [`UniversalSensor`].
+    pub fn build_as5047p(spi: SPI) -> Self {
+        Self::As5047p(As5047p::new(spi))
+    }
+
+    /// Build a [`GenericSsi`] encoder wrapped in [`UniversalSensor`].
+    pub fn build_generic_ssi(spi: SPI, resolution_bits: u8) -> Self {
+        match GenericSsi::new(spi, resolution_bits) {
+            Ok(dev) => Self::GenericSsi(dev),
+            Err(_) => Self::fallback(),
+        }
+    }
+}
+
+impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock>
+    UniversalSensor<I2C, SPI, C>
+{
+    /// Instantiate a sensor for `slot` (`0..4`) at runtime from [`ControlTable`]
+    /// on the board's compile-time bus peripherals (`i2c` / `spi`), board-agnostically.
+    pub fn build_from_control_table(
+        slot: usize,
+        table: &ControlTable,
+        i2c: Option<I2C>,
+        spi: Option<SPI>,
+    ) -> Self {
+        let sensor_type = table.sensor_type(slot);
+        let bus_addr = table.sensor_bus_addr(slot);
+        let cfg = table.sensor_config();
+        match sensor_type {
+            SensorType::None => Self::fallback(),
+            SensorType::Tmag5273 => match i2c {
+                Some(bus) => {
+                    let addr = if bus_addr == 0 { 0x35 } else { bus_addr };
+                    Self::build_tmag5273(bus, addr, DeviceVariant::B2, cfg)
+                        .unwrap_or_else(|_| Self::fallback())
+                }
+                None => Self::fallback(),
+            },
+            SensorType::As5600 => match i2c {
+                Some(bus) => Self::build_as5600(bus, bus_addr),
+                None => Self::fallback(),
+            },
+            SensorType::Mt6701 => match spi {
+                Some(dev) => Self::build_mt6701(dev, SpiMode::Mode1, 3),
+                None => Self::fallback(),
+            },
+            SensorType::As5048a => match spi {
+                Some(dev) => Self::build_as5048a(dev),
+                None => Self::fallback(),
+            },
+            SensorType::As5047p => match spi {
+                Some(dev) => Self::build_as5047p(dev),
+                None => Self::fallback(),
+            },
+            SensorType::GenericSsi => match spi {
+                Some(dev) => Self::build_generic_ssi(dev, 14),
+                None => Self::fallback(),
+            },
+        }
+    }
 }
 
 impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock> Sensor<C>
@@ -159,6 +250,10 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock> S
         match self {
             Self::Tmag(s) => <Tmag5273Sensor<I2C> as Sensor<C>>::base(s),
             Self::Mt6701(s) => <Mt6701<SPI> as Sensor<C>>::base(s),
+            Self::As5048a(s) => <As5048a<SPI> as Sensor<C>>::base(s),
+            Self::As5047p(s) => <As5047p<SPI> as Sensor<C>>::base(s),
+            Self::As5600(s) => <As5600<I2C> as Sensor<C>>::base(s),
+            Self::GenericSsi(s) => <GenericSsi<SPI> as Sensor<C>>::base(s),
             Self::Fallback(s) => <DummySensor<C> as Sensor<C>>::base(s),
         }
     }
@@ -167,6 +262,10 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock> S
         match self {
             Self::Tmag(s) => <Tmag5273Sensor<I2C> as Sensor<C>>::base_mut(s),
             Self::Mt6701(s) => <Mt6701<SPI> as Sensor<C>>::base_mut(s),
+            Self::As5048a(s) => <As5048a<SPI> as Sensor<C>>::base_mut(s),
+            Self::As5047p(s) => <As5047p<SPI> as Sensor<C>>::base_mut(s),
+            Self::As5600(s) => <As5600<I2C> as Sensor<C>>::base_mut(s),
+            Self::GenericSsi(s) => <GenericSsi<SPI> as Sensor<C>>::base_mut(s),
             Self::Fallback(s) => <DummySensor<C> as Sensor<C>>::base_mut(s),
         }
     }
@@ -175,6 +274,10 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock> S
         match self {
             Self::Tmag(s) => <Tmag5273Sensor<I2C> as Sensor<C>>::get_sensor_angle(s),
             Self::Mt6701(s) => <Mt6701<SPI> as Sensor<C>>::get_sensor_angle(s),
+            Self::As5048a(s) => <As5048a<SPI> as Sensor<C>>::get_sensor_angle(s),
+            Self::As5047p(s) => <As5047p<SPI> as Sensor<C>>::get_sensor_angle(s),
+            Self::As5600(s) => <As5600<I2C> as Sensor<C>>::get_sensor_angle(s),
+            Self::GenericSsi(s) => <GenericSsi<SPI> as Sensor<C>>::get_sensor_angle(s),
             Self::Fallback(s) => <DummySensor<C> as Sensor<C>>::get_sensor_angle(s),
         }
     }
@@ -183,6 +286,10 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock> S
         match self {
             Self::Tmag(s) => <Tmag5273Sensor<I2C> as Sensor<C>>::status(s),
             Self::Mt6701(s) => <Mt6701<SPI> as Sensor<C>>::status(s),
+            Self::As5048a(s) => <As5048a<SPI> as Sensor<C>>::status(s),
+            Self::As5047p(s) => <As5047p<SPI> as Sensor<C>>::status(s),
+            Self::As5600(s) => <As5600<I2C> as Sensor<C>>::status(s),
+            Self::GenericSsi(s) => <GenericSsi<SPI> as Sensor<C>>::status(s),
             Self::Fallback(s) => <DummySensor<C> as Sensor<C>>::status(s),
         }
     }
@@ -195,6 +302,10 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock> S
         match self {
             Self::Tmag(s) => s.sensor_config(),
             Self::Mt6701(s) => s.sensor_config(),
+            Self::As5048a(s) => s.sensor_config(),
+            Self::As5047p(s) => s.sensor_config(),
+            Self::As5600(s) => s.sensor_config(),
+            Self::GenericSsi(s) => s.sensor_config(),
             Self::Fallback(_) => SensorConfig::default(),
         }
     }
@@ -203,6 +314,10 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock> S
         match self {
             Self::Tmag(s) => s.apply_sensor_config(cfg),
             Self::Mt6701(s) => s.apply_sensor_config(cfg),
+            Self::As5048a(s) => s.apply_sensor_config(cfg),
+            Self::As5047p(s) => s.apply_sensor_config(cfg),
+            Self::As5600(s) => s.apply_sensor_config(cfg),
+            Self::GenericSsi(s) => s.apply_sensor_config(cfg),
             Self::Fallback(_) => Err(SensorConfigError::Unsupported),
         }
     }

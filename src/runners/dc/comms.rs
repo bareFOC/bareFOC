@@ -142,7 +142,7 @@ unsafe fn I3C2_ER() {
     unsafe { service_i3c2_isr() };
 }
 
-pub type TargetType = Stm32I3cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 768, 160>;
+pub type TargetType = Stm32I3cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 768, 176>;
 pub static mut TARGET_STORE: core::mem::MaybeUninit<TargetType> = core::mem::MaybeUninit::uninit();
 
 fn with_i3c2_target<R>(f: impl FnOnce(&mut TargetType) -> R) -> R {
@@ -220,7 +220,7 @@ fn sync_telemetry_into_target(target: &mut TargetType) {
 #[inline(never)]
 pub fn build_multibus_map(
     initial_motors: &[SharedServoState; N_MOTORS],
-) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 768, 160> {
+) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 768, 176> {
     let mut multibus_map = multi_motor_profile(*initial_motors);
 
     let _ = multibus_map.set(

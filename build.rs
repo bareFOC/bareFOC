@@ -78,7 +78,11 @@ fn main() {
     let bsp_code = bare_bsp::codegen::generate_bsp_rust_code(&board);
     fs::write(out_dir.join("bsp_generated.rs"), bsp_code)
         .expect("Failed to write bsp_generated.rs");
-    if board.kinematics_coupling_mask != 0 {
+    let mcu_lower = board.board.mcu.to_ascii_lowercase();
+    let is_fpu_mcu = mcu_lower.starts_with("stm32h503")
+        || mcu_lower.starts_with("stm32g431")
+        || mcu_lower.starts_with("rp2350");
+    if board.kinematics_coupling_mask != 0 || (board.total_motor_channels() >= 2 && is_fpu_mcu) {
         println!("cargo:rustc-cfg=kinematics_2dof");
     }
 

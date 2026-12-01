@@ -83,6 +83,7 @@ py32f403 = [
     "dep:panic-halt",
 ]
 bootloader = []
+kinematics-2dof = ["barefoc-core/kinematics-2dof"]
 multi-motor = []
 self-test = []
 uart = []

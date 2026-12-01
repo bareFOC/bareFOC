@@ -379,7 +379,15 @@ impl RegisterBridge for SharedServoState {
             | RegisterId::LutPoints
             | RegisterId::LutPointIndex
             | RegisterId::LutPointValue
-            | RegisterId::LutStatus => SHARED_DC.lock(|dc| {
+            | RegisterId::LutStatus
+            | RegisterId::BoundaryEnabled
+            | RegisterId::HomingMode
+            | RegisterId::BoundaryCenterAlpha
+            | RegisterId::BoundaryCenterBeta
+            | RegisterId::BoundaryMargin
+            | RegisterId::BoundaryRayIndex
+            | RegisterId::BoundaryRayRadius
+            | RegisterId::Calib2DRayProgress => SHARED_DC.lock(|dc| {
                 let s = dc.borrow();
                 match id {
                     RegisterId::TransmissionType => Ok(RegisterValue::U8(s.kin.transmission_type)),
@@ -429,6 +437,23 @@ impl RegisterBridge for SharedServoState {
                     RegisterId::OuterPidBeta_Lim => {
                         Ok(RegisterValue::Float(s.kin.outer_pid_beta[3]))
                     }
+                    RegisterId::BoundaryEnabled => {
+                        Ok(RegisterValue::U8(if s.kin.boundary_enabled { 1 } else { 0 }))
+                    }
+                    RegisterId::HomingMode => Ok(RegisterValue::U8(s.kin.homing_mode)),
+                    RegisterId::BoundaryCenterAlpha => {
+                        Ok(RegisterValue::Float(s.kin.boundary_center[0]))
+                    }
+                    RegisterId::BoundaryCenterBeta => {
+                        Ok(RegisterValue::Float(s.kin.boundary_center[1]))
+                    }
+                    RegisterId::BoundaryMargin => Ok(RegisterValue::Float(s.kin.boundary_margin)),
+                    RegisterId::BoundaryRayIndex => Ok(RegisterValue::U8(s.boundary_ray_index)),
+                    RegisterId::BoundaryRayRadius => {
+                        let idx = (s.boundary_ray_index as usize).min(MAX_FLASH_LUT_POINTS - 1);
+                        Ok(RegisterValue::Float(s.kin.boundary_r_max[idx]))
+                    }
+                    RegisterId::Calib2DRayProgress => Ok(RegisterValue::U8(s.calib_2d_progress)),
                     RegisterId::OuterPidBeta_Ramp => {
                         Ok(RegisterValue::Float(s.kin.outer_pid_beta[4]))
                     }
@@ -642,6 +667,29 @@ impl RegisterBridge for SharedServoState {
                         (RegisterId::DiffMatrix_T22, RegisterValue::Float(v)) => {
                             s.kin.diff_matrix[3] = v
                         }
+                        (RegisterId::BoundaryEnabled, RegisterValue::U8(v)) => {
+                            s.kin.boundary_enabled = v != 0
+                        }
+                        (RegisterId::HomingMode, RegisterValue::U8(v)) => {
+                            s.kin.homing_mode = v.min(1)
+                        }
+                        (RegisterId::BoundaryCenterAlpha, RegisterValue::Float(v)) => {
+                            s.kin.boundary_center[0] = v
+                        }
+                        (RegisterId::BoundaryCenterBeta, RegisterValue::Float(v)) => {
+                            s.kin.boundary_center[1] = v
+                        }
+                        (RegisterId::BoundaryMargin, RegisterValue::Float(v)) => {
+                            s.kin.boundary_margin = v.max(0.0)
+                        }
+                        (RegisterId::BoundaryRayIndex, RegisterValue::U8(v)) => {
+                            s.boundary_ray_index = v.min((MAX_FLASH_LUT_POINTS - 1) as u8)
+                        }
+                        (RegisterId::BoundaryRayRadius, RegisterValue::Float(v)) => {
+                            let idx =
+                                (s.boundary_ray_index as usize).min(MAX_FLASH_LUT_POINTS - 1);
+                            s.kin.boundary_r_max[idx] = v.max(0.0);
+                        }
                         (RegisterId::LinkageL1, RegisterValue::Float(v)) => {
                             s.kin.linkage_lengths[0] = v
                         }
@@ -681,6 +729,8 @@ pub struct DcRunnerState<const N: usize, const S: usize> {
     pub sensor_map: [u8; N],
     pub joint_names: [&'static str; N],
     pub kin: KinematicsFlashConfig,
+    pub boundary_ray_index: u8,
+    pub calib_2d_progress: u8,
     pub lut_point_index: u16,
     pub joint_targets: [f32; N],
     pub joint_angles: [f32; N],
@@ -708,6 +758,8 @@ impl<const N: usize, const S: usize> DcRunnerState<N, S> {
             sensor_map,
             joint_names,
             kin: KinematicsFlashConfig::default_const(),
+            boundary_ray_index: 0,
+            calib_2d_progress: 0,
             lut_point_index: 0,
             joint_targets: [0.0; N],
             joint_angles: [0.0; N],

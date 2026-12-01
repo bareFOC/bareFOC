@@ -16,6 +16,7 @@ use barefoc_core::control_table::{
     REG_PRESENT_VELOCITY, REG_REBOOT_CMD, REG_SAVE_CONFIG_CMD, REG_VEL_D_GAIN, REG_VEL_I_GAIN,
     REG_VEL_P_GAIN, REG_VELOCITY_LIMIT, REG_VOLTAGE_LIMIT,
 };
+use barefoc_core::DiscoveredSensor;
 use barefoc_core::current_sense::current_mirror::CurrentMirrorSense;
 use barefoc_core::kinematics::calibration::{AutonomousCalibrator, CalibrationConfig};
 use barefoc_core::kinematics::{ActuatorAssembly, DynamicTransmission, MotorControl};
@@ -39,7 +40,6 @@ use embassy_stm32::time::Hertz;
 use embassy_stm32::usart::Uart;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use rtt_target::{rprintln, DownChannel};
-use tmag_rs::DeviceVariant;
 
 use crate::bsp::{N_MOTORS, N_SENSORS};
 use commands::handle_unified_command;
@@ -269,82 +269,21 @@ fn init_board_and_motors(
         Some(cs)
     });
 
-    // Sensor I2C Bus Probe & TMAG5273 Discovery
+    // Deterministic Sensor Bus Initialization (no boot-time auto-assignment)
+    let desired_hz = initial_motors[0].sensor_bus_freq_hz;
+    let bus_hz = if desired_hz > 0 { desired_hz } else { 400_000 };
     let mut i2c_cfg = I2cConfig::default();
-    i2c_cfg.frequency = Hertz(400_000);
-    let mut i2c1 = I2c::new_blocking(sbus.bus, sbus.scl, sbus.sda, i2c_cfg);
+    i2c_cfg.frequency = Hertz(bus_hz);
+    let i2c1 = I2c::new_blocking(sbus.bus, sbus.scl, sbus.sda, i2c_cfg);
     let mut i2c1_bus = Stm32I2cBusControl::new(
         crate::bsp::embassy_bsp::SENSOR_BUS_PAC,
         crate::bsp::SYSTEM_CLOCK_HZ,
-        400_000,
+        bus_hz,
     );
     let _ = i2c1_bus.recover_bus();
-
-    let mut detected_tmags: [(u8, DeviceVariant); N_SENSORS] =
-        [(0u8, DeviceVariant::A1); N_SENSORS];
-    let mut detected_count: usize = 0;
-
-    for _attempt in 0..3 {
-        detected_count = 0;
-        for &addr in crate::bsp::SENSOR_CANDIDATE_ADDRS {
-            if detected_count >= N_SENSORS {
-                break;
-            }
-            let mut mfr_id = [0u8; 2];
-            if i2c1.blocking_write_read(addr, &[0x0E], &mut mfr_id).is_ok()
-                && u16::from_le_bytes(mfr_id) == 0x5449
-            {
-                let mut dev_id = [0u8; 1];
-                let variant = if i2c1.blocking_write_read(addr, &[0x0F], &mut dev_id).is_ok() {
-                    match dev_id[0] & 0x03 {
-                        1 => DeviceVariant::B1,
-                        2 => DeviceVariant::C1,
-                        3 => DeviceVariant::D1,
-                        _ => DeviceVariant::A1,
-                    }
-                } else {
-                    DeviceVariant::A1
-                };
-                detected_tmags[detected_count] = (addr, variant);
-                detected_count += 1;
-            }
-        }
-        if detected_count > 0 {
-            break;
-        }
-    }
-    TMAG_DETECTED.store(detected_count > 0, Ordering::Relaxed);
-
-    embassy_time::block_for(Duration::from_millis(1));
-    let probed_max_hz = if detected_count > 0 {
-        i2c1_bus.probe_max_frequency_hz(
-            &[1_000_000, 800_000, 400_000, 200_000, 100_000, 50_000],
-            50_000,
-            |_hz| {
-                detected_tmags[..detected_count].iter().all(|&(addr, _)| {
-                    let mut ok_cnt = 0u32;
-                    for _ in 0..20 {
-                        let mut buf = [0u8; 2];
-                        if i2c1.blocking_write_read(addr, &[0x19], &mut buf).is_ok() {
-                            ok_cnt += 1;
-                        }
-                    }
-                    ok_cnt == 20
-                })
-            },
-        )
-    } else {
-        50_000
-    };
-    let desired_hz = initial_motors[0].sensor_bus_freq_hz;
-    let best_i2c1_hz = if desired_hz > 0 {
-        core::cmp::min(desired_hz, probed_max_hz)
-    } else {
-        probed_max_hz
-    };
-    let _ = i2c1_bus.set_bus_frequency_hz(best_i2c1_hz);
+    let _ = i2c1_bus.set_bus_frequency_hz(bus_hz);
     SHARED_DC.lock(|dc| {
-        dc.borrow_mut().motors[0].sensor_bus_freq_hz = best_i2c1_hz;
+        dc.borrow_mut().motors[0].sensor_bus_freq_hz = bus_hz;
     });
 
     // SAFETY: `SENSOR_I2C_BUS` is initialized once here before any `SharedI2cDevice` is created.
@@ -354,37 +293,24 @@ fn init_board_and_motors(
         &*ptr
     };
 
-    let mut slot_sensors: [Option<MotorSensorType>; N_SENSORS] = core::array::from_fn(|_| None);
-    for slot_idx in 0..detected_count {
-        let (addr, variant) = detected_tmags[slot_idx];
-        let motor_idx = crate::bsp::SENSOR_SLOTS
-            .get(slot_idx)
-            .map(|s| (s.motor as usize).min(N_MOTORS - 1))
-            .unwrap_or(slot_idx.min(N_MOTORS - 1));
-        let m_cfg = &initial_motors[motor_idx];
-        let sensor_cfg = SensorConfig {
-            range: m_cfg.sensor_range,
-            averaging: m_cfg.sensor_averaging,
-            power_mode: 0,
-            crc_enabled: m_cfg.sensor_crc_enable != 0,
-            glitch_filter: true,
-            tempco: m_cfg.sensor_tempco,
-            read_mode: m_cfg.sensor_read_mode,
-            gain_channel: m_cfg.sensor_gain_channel,
-            gain: m_cfg.sensor_gain,
-            offset_1: m_cfg.sensor_offset_1,
-            offset_2: m_cfg.sensor_offset_2,
-        };
-
-        if let Ok(sensor) = DcSensor::build_tmag5273(
-            crate::hal::SharedI2cDevice::new(shared_i2c),
-            addr,
-            variant,
-            sensor_cfg,
-        ) {
-            slot_sensors[slot_idx] = Some(sensor);
-        }
-    }
+    let mut slot_sensors: [Option<MotorSensorType>; N_SENSORS] = SHARED_CONTROL_TABLE.lock(|ct| {
+        let table = ct.borrow();
+        core::array::from_fn(|slot_idx| {
+            let sensor = DcSensor::build_from_control_table(
+                slot_idx,
+                &table,
+                Some(crate::hal::SharedI2cDevice::new(shared_i2c)),
+                None,
+            );
+            if matches!(sensor, DcSensor::Fallback(_)) {
+                None
+            } else {
+                Some(sensor)
+            }
+        })
+    });
+    let detected_count = slot_sensors.iter().filter(|s| s.is_some()).count();
+    TMAG_DETECTED.store(detected_count > 0, Ordering::Relaxed);
 
     let sensor_map = SHARED_DC.lock(|dc| dc.borrow().sensor_map);
     let mut has_sensor = false;
@@ -881,6 +807,52 @@ async fn motor_task(
             table.write_f32(REG_PRESENT_CURRENT, max_current_a);
             table.write_f32(REG_PRESENT_POSITION, shaft_angles[0]);
             table.write_f32(REG_PRESENT_VELOCITY, shaft_vels[0]);
+
+            if !motors.iter().any(|m| m.enabled != 0) && table.check_and_clear_scan_sensors_request() {
+                let shared_i2c: &'static RefCell<I2c<'static, Blocking, Master>> = unsafe {
+                    &*(*core::ptr::addr_of!(SENSOR_I2C_BUS)).as_ptr()
+                };
+                let mut shared_dev = crate::hal::SharedI2cDevice::new(shared_i2c);
+                let mut addrs = [0u8; 8];
+                let mut addr_len = 0usize;
+                for &a in tmag_rs::CANDIDATE_ADDRESSES
+                    .iter()
+                    .chain(&[barefoc_drivers::encoders::i2c::as5600::AS5600_DEFAULT_I2C_ADDR])
+                    .chain(crate::bsp::SENSOR_CANDIDATE_ADDRS.iter())
+                {
+                    if addr_len < addrs.len() && !addrs[..addr_len].contains(&a) {
+                        addrs[addr_len] = a;
+                        addr_len += 1;
+                    }
+                }
+                let mut found = [DiscoveredSensor::empty(); barefoc_core::MAX_DISCOVERED_SENSORS];
+                let count = barefoc_core::scan_i2c_standard(
+                    &mut shared_dev,
+                    &addrs[..addr_len],
+                    |freq| {
+                        let _ = i2c1_bus.set_bus_frequency_hz(freq);
+                    },
+                    |i2c, addr| {
+                        if tmag_rs::probe_device(i2c, addr).is_ok() {
+                            Some(barefoc_core::control_table::SENSOR_TYPE_TMAG5273)
+                        } else if barefoc_drivers::encoders::i2c::as5600::probe_device(i2c, addr)
+                            .is_ok()
+                        {
+                            Some(barefoc_core::control_table::SENSOR_TYPE_AS5600)
+                        } else {
+                            None
+                        }
+                    },
+                    &mut found,
+                );
+                let restore_hz = {
+                    let f = table.sensor_bus_freq_hz();
+                    if f > 0 { f } else { 400_000 }
+                };
+                let _ = i2c1_bus.set_bus_frequency_hz(restore_hz);
+                table.set_scan_results(&found[..count]);
+                rprintln!("On-demand sensor scan complete: {} sensor(s) found.", count);
+            }
 
             let save_req = SAVE_CONFIG_REQUESTED.swap(false, Ordering::Relaxed);
             if save_req || table.read_u8(REG_SAVE_CONFIG_CMD) == CMD_SAVE_CONFIG {

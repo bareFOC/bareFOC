@@ -193,6 +193,17 @@ fn load_boot_config(
         }
     }
 
+    for (slot_idx, meta) in crate::bsp::SENSOR_SLOTS.iter().take(4).enumerate() {
+        let default_ty = barefoc_core::control_table::SensorType::from_str_name(meta.sensor_type)
+            .unwrap_or(barefoc_core::control_table::SensorType::None);
+        boot_table.configure_sensor_slot(
+            slot_idx,
+            default_ty,
+            meta.supported_mask,
+            meta.runtime_configurable,
+        );
+    }
+
     SHARED_CONTROL_TABLE.lock(|ct| *ct.borrow_mut() = boot_table);
     GLOBAL_STORAGE.lock(|gs| *gs.borrow_mut() = Some(storage));
     SHARED_DC.lock(|dc| {

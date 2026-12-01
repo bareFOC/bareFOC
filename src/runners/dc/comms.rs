@@ -25,7 +25,6 @@ use crate::bsp::N_MOTORS;
 
 pub const REG_SAVE_CONFIG_MULTIBUS: u16 = barefoc_multibus::REG_SAVE_CONFIG;
 pub const REG_SENSOR_MAP_MULTIBUS: u16 = barefoc_multibus::REG_SENSOR_MAP;
-pub const REG_SUPPORTED_SENSORS_MULTIBUS: u16 = barefoc_multibus::REG_SUPPORTED_SENSORS;
 
 fn bootloader_write_hook(frame: &[u8]) {
     if frame.len() == 1 && frame[0] == 0xF0 {
@@ -280,10 +279,23 @@ pub fn build_multibus_map(
     });
     let _ = multibus_map.set(REG_COUPLING_MASK_OFFSET, &[boot_coupling]);
     let _ = multibus_map.set(REG_SENSOR_MAP_MULTIBUS, &boot_smap);
-    let _ = multibus_map.set(
-        REG_SUPPORTED_SENSORS_MULTIBUS,
-        &crate::bsp::SUPPORTED_SENSORS_MASK.to_le_bytes(),
-    );
+    let mask_ids = [
+        barefoc_drivers::comms::registers::RegisterId::Sensor0SupportedMask,
+        barefoc_drivers::comms::registers::RegisterId::Sensor1SupportedMask,
+        barefoc_drivers::comms::registers::RegisterId::Sensor2SupportedMask,
+        barefoc_drivers::comms::registers::RegisterId::Sensor3SupportedMask,
+    ];
+    for (slot_idx, id) in mask_ids.iter().enumerate() {
+        let encoded = if let Some(meta) = crate::bsp::SENSOR_SLOTS.get(slot_idx) {
+            barefoc_core::control_table::encode_slot_supported_mask(
+                meta.supported_mask,
+                meta.runtime_configurable,
+            )
+        } else {
+            barefoc_core::control_table::SENSOR_MASK_LOCKED_BIT
+        };
+        let _ = multibus_map.set(reg_offset(*id), &encoded.to_le_bytes());
+    }
     register_sensor_map_hook(&mut multibus_map, sensor_map_hook)
         .expect("Failed to register SensorMap hook");
 

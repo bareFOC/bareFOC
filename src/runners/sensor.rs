@@ -210,7 +210,9 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock>
         let bus_addr = table.sensor_bus_addr(slot);
         let cfg = table.sensor_config();
         match sensor_type {
-            SensorType::None => Self::fallback(),
+            SensorType::None | SensorType::Virtual | SensorType::Qei | SensorType::Hall => {
+                Self::fallback()
+            }
             SensorType::Tmag5273 => match i2c {
                 Some(bus) => {
                     let addr = if bus_addr == 0 { 0x35 } else { bus_addr };
@@ -219,7 +221,7 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock>
                 }
                 None => Self::fallback(),
             },
-            SensorType::As5600 => match i2c {
+            SensorType::As5600 | SensorType::As5048b => match i2c {
                 Some(bus) => Self::build_as5600(bus, bus_addr),
                 None => Self::fallback(),
             },
@@ -231,7 +233,7 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock>
                 Some(dev) => Self::build_as5048a(dev),
                 None => Self::fallback(),
             },
-            SensorType::As5047p => match spi {
+            SensorType::As5047p | SensorType::Ma730 => match spi {
                 Some(dev) => Self::build_as5047p(dev),
                 None => Self::fallback(),
             },

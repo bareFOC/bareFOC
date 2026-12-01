@@ -21,6 +21,7 @@ fn emit_check_cfg() {
         "drv_drv8311",
         "sensor_tmag5273",
         "sensor_mt6701",
+        "kinematics_2dof",
     ];
     for cfg in cfgs {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
@@ -61,9 +62,15 @@ fn main() {
     let memory_x = bare_bsp::codegen::generate_memory_x(&board);
     fs::write(out_dir.join("memory.x"), memory_x).expect("Failed to write memory.x");
 
+    // `parse_barefoc_cfg` above validates named [kinematics <name>] joints and
+    // derives KINEMATICS_COUPLING_MASK / KINEMATICS_SENSOR_MAP; generate_bsp_rust_code
+    // emits them along with KINEMATICS_JOINTS into bsp_generated.rs.
     let bsp_code = bare_bsp::codegen::generate_bsp_rust_code(&board);
     fs::write(out_dir.join("bsp_generated.rs"), bsp_code)
         .expect("Failed to write bsp_generated.rs");
+    if board.kinematics_coupling_mask != 0 {
+        println!("cargo:rustc-cfg=kinematics_2dof");
+    }
 
     let defmt_x = out_dir.join("defmt.x");
     if !defmt_x.exists() {

@@ -7,7 +7,7 @@ use barefoc_core::common::time::Clock;
 use barefoc_core::kinematics::calibration::{AutonomousCalibrator, CalibrationConfig};
 use barefoc_core::kinematics::{
     ActuatorAssembly, CoupledDifferential, DynamicTransmission, EccentricCam, FourBarBranch,
-    FourBarLinkage, LinearGear, LutTransmission, MotorControl, TopologyPreset,
+    FourBarLinkage, LinearGear, LutTransmission, MotorControl,
 };
 use barefoc_core::motor::enums::{MotionControlType, TorqueControlType};
 use barefoc_core::safety::{SafetyConfig, SafetyInput, SafetySupervisor};
@@ -28,16 +28,16 @@ use barefoc_core::control_table::{
     REG_PRESENT_POSITION, REG_PRESENT_TEMPERATURE, REG_PRESENT_VELOCITY,
     REG_REBOOT_CMD, REG_SAVE_CONFIG_CMD, CMD_SAVE_CONFIG, CMD_REBOOT_BOOTLOADER,
     REG_POS_P_GAIN, REG_VEL_P_GAIN, REG_VEL_I_GAIN, REG_VEL_D_GAIN,
-    REG_VOLTAGE_LIMIT, REG_VELOCITY_LIMIT, REG_GOAL_POSITION, REG_TOPOLOGY_PRESET,
+    REG_VOLTAGE_LIMIT, REG_VELOCITY_LIMIT, REG_GOAL_POSITION,
     REG_MIN_POSITION_LIMIT, REG_MAX_POSITION_LIMIT,
 };
 use barefoc_stm32::stm32h5::flash_storage::{KinematicsFlashConfig, MAX_FLASH_LUT_POINTS};
 use barefoc_stm32::stm32h5::H5FlashStorage;
 use barefoc_multibus::profile::{
     multi_motor_profile, refresh_telemetry_multi, reg_offset, register_save_config_hook,
-    register_sensor_map_hook, register_topology_mode_hook, sync_rw_from_bridge_multi,
-    MultiMotorState,
+    register_sensor_map_hook, sync_rw_from_bridge_multi, MultiMotorState,
 };
+use barefoc_multibus::{register_coupling_mask_hook, REG_COUPLING_MASK_OFFSET};
 use barefoc_multibus::table::HookResult;
 use barefoc_multibus::transport::RegServer;
 use barefoc_stm32::bus_target_i3c::{ServiceOutcome, Stm32I3cTarget};
@@ -79,14 +79,34 @@ static SHARED_CONTROL_TABLE: Mutex<CriticalSectionRawMutex, RefCell<ControlTable
 /// Custom register offset for flash configuration save trigger over MultiBus (0x55).
 pub const REG_SAVE_CONFIG_MULTIBUS: u16 = barefoc_multibus::REG_SAVE_CONFIG;
 
-/// Custom register offset for runtime topology switching over MultiBus.
-pub const REG_TOPOLOGY_MODE: u16 = barefoc_multibus::REG_TOPOLOGY_MODE;
-
 /// Custom register offset for 4-channel sensor map `[u8; 4]` over MultiBus.
 pub const REG_SENSOR_MAP_MULTIBUS: u16 = barefoc_multibus::REG_SENSOR_MAP;
 
 /// Read-only register offset for `SUPPORTED_SENSORS_MASK` (`u16` LE) over MultiBus.
 pub const REG_SUPPORTED_SENSORS_MULTIBUS: u16 = barefoc_multibus::REG_SUPPORTED_SENSORS;
+
+/// Clamps a runtime coupling mask to the three supported 2-DOF pairs.
+///
+/// Only bits `0x01` (motors 0,1), `0x02` (motors 2,3), and `0x04` (motors 1,2)
+/// are valid. Bit 2 is cleared whenever bit 0 or bit 1 is set because those
+/// pairs already claim motor 1 or motor 2.
+pub(crate) const fn clamp_coupling_mask(mask: u8) -> u8 {
+    let mut mask = mask & 0x07;
+    if mask & 0x03 != 0 {
+        mask &= !0x04;
+    }
+    mask
+}
+
+/// Parses a decimal or `0x`-prefixed coupling mask argument from ASCII commands.
+fn parse_coupling_mask_arg(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    let value = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u8::from_str_radix(value, if trimmed.len() != value.len() { 16 } else { 10 }).ok()
+}
 
 /// Validates a `REG_MOTORx_SENSOR_TYPE` write against `bsp::SUPPORTED_SENSORS_MASK`.
 #[allow(dead_code)]
@@ -773,8 +793,11 @@ impl RegisterBridge for SharedServoState {
 #[derive(Clone, Copy)]
 pub struct SharedQuadState {
     pub motors: [SharedServoState; 4],
-    pub topology_mode: u8,
+    /// 2-DOF coupling bitmask (`0xE3`), clamped to bits 0x01 / 0x02 / 0x04.
+    pub coupling_mask: u8,
     pub sensor_map: [u8; 4],
+    /// Joint names seeded from named `[kinematics <name>]` sections at boot.
+    pub joint_names: [&'static str; 4],
     pub kin: KinematicsFlashConfig,
     pub lut_point_index: u16,
     pub joint_targets: [f32; 4],
@@ -787,8 +810,9 @@ impl SharedQuadState {
     pub const fn new() -> Self {
         Self {
             motors: [SharedServoState::new(); 4],
-            topology_mode: 0, // Four1Dof
-            sensor_map: [0, 1, 2, 3],
+            coupling_mask: clamp_coupling_mask(crate::bsp::KINEMATICS_COUPLING_MASK),
+            sensor_map: crate::bsp::KINEMATICS_SENSOR_MAP,
+            joint_names: ["j0", "j1", "j2", "j3"],
             kin: KinematicsFlashConfig::default_const(),
             lut_point_index: 0,
             joint_targets: [0.0; 4],
@@ -954,7 +978,11 @@ async fn motor_task(
         let ptr = (*core::ptr::addr_of_mut!(ASSEMBLY_STORE)).as_mut_ptr();
         ptr.write(ActuatorAssembly::<4, 4>::new().with_downsample(10));
         let asm_ref = &mut *ptr;
-        asm_ref.set_topology(TopologyPreset::Four1Dof);
+        let boot_mask = SHARED_QUAD.lock(|s| s.borrow().coupling_mask);
+        asm_ref.set_coupling_mask(boot_mask);
+        for (idx, name) in SHARED_QUAD.lock(|s| s.borrow().joint_names).iter().enumerate() {
+            asm_ref.set_joint_name(idx, name);
+        }
         asm_ref
     };
 
@@ -995,8 +1023,9 @@ async fn motor_task(
 
     let mut last_kin: KinematicsFlashConfig = SHARED_QUAD.lock(|s| s.borrow().kin);
     let mut _dyn_tx: DynamicTransmission<MAX_FLASH_LUT_POINTS> = build_dynamic_transmission(&last_kin);
+    let mut last_table_coupling = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().coupling_mask());
 
-    rprintln!("Quad motor task started at 1 kHz with multi-topology kinematics.");
+    rprintln!("Quad motor task started at 1 kHz with 1-DOF / 2-DOF joint kinematics.");
 
     loop {
         ticker.next().await;
@@ -1015,18 +1044,29 @@ async fn motor_task(
             rprintln!("BootLoopGuard cleared after 50 ms healthy I3C2 + motor execution.");
         }
 
-        // 1. Fetch updated state & topology from SHARED_QUAD
-        let (topology_mode, sensor_map, kin, joint_targets, motor_states) = SHARED_QUAD.lock(|s| {
+        // 1. Fetch updated state from SHARED_QUAD. Fibre writes the coupling mask
+        // directly into the ControlTable, so detect that path separately and
+        // converge it onto SHARED_QUAD before driving the assembly.
+        let table_coupling = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().coupling_mask());
+        if table_coupling != last_table_coupling {
+            let accepted = clamp_coupling_mask(table_coupling);
+            SHARED_QUAD.lock(|sq| {
+                let mut s = sq.borrow_mut();
+                s.coupling_mask = accepted;
+                s.kin.coupling_mask = accepted;
+            });
+        }
+        last_table_coupling = table_coupling;
+
+        let (coupling_mask, sensor_map, kin, joint_targets, motor_states) = SHARED_QUAD.lock(|s| {
             let s = s.borrow();
-            (s.topology_mode, s.sensor_map, s.kin, s.joint_targets, s.motors)
+            (s.coupling_mask, s.sensor_map, s.kin, s.joint_targets, s.motors)
         });
 
-        // 2. Check for dynamic topology & transmission changes
-        let current_preset = assembly.topology();
-        let target_preset = TopologyPreset::from_u8(topology_mode);
-        if current_preset != target_preset {
-            assembly.set_topology(target_preset);
-            rprintln!("Dynamic topology switched to {:?} (mode={})", target_preset, topology_mode);
+        // 2. Check for dynamic coupling & transmission changes
+        if assembly.coupling_mask() != coupling_mask {
+            assembly.set_coupling_mask(coupling_mask);
+            rprintln!("Assembly coupling mask updated to 0x{:02X}", coupling_mask);
         }
         if kin != last_kin {
             last_kin = kin;
@@ -1208,13 +1248,14 @@ async fn motor_task(
                 AssemblyDCMotor(&mut m3[0]),
             ];
 
-            if assembly.topology() == TopologyPreset::Four1Dof {
-                // In independent 1-DOF mode, drive motors with SafetySupervisor-clamped targets
+            if assembly.coupling_mask() == 0 {
+                // With no coupled pairs, every motor runs as an independent 1-DOF
+                // joint driven by its SafetySupervisor-clamped target.
                 for i in 0..4 {
                     wrapped[i].move_motor(clamped_targets[i], &CLOCK);
                 }
             } else {
-                // In coupled 2-DOF or mixed topologies, execute outer joint kinematics
+                // Coupled 2-DOF joints run the outer joint kinematics loop.
                 assembly.step_motors(&mut wrapped, &CLOCK);
             }
         }
@@ -1269,13 +1310,14 @@ async fn motor_task(
             let mut table = ct.borrow_mut();
 
             // Synchronize runtime MultiBus register writes (SHARED_QUAD) into SHARED_CONTROL_TABLE
-            let (sq_motors, sq_topo, sq_selected) = SHARED_QUAD.lock(|sq| {
+            let (sq_motors, sq_coupling, sq_selected) = SHARED_QUAD.lock(|sq| {
                 let s = sq.borrow();
-                (s.motors, s.topology_mode, s.selected_motor as usize)
+                (s.motors, s.coupling_mask, s.selected_motor as usize)
             });
 
             let sel = if sq_selected < 4 { sq_selected } else { 0 };
-            table.write_u8(REG_TOPOLOGY_PRESET, sq_topo);
+            table.set_coupling_mask(clamp_coupling_mask(sq_coupling));
+            last_table_coupling = table.coupling_mask();
             table.write_f32(REG_POS_P_GAIN, sq_motors[sel].p_angle);
             table.write_f32(REG_VEL_P_GAIN, sq_motors[sel].pid_vel_p);
             table.write_f32(REG_VEL_I_GAIN, sq_motors[sel].pid_vel_i);
@@ -1332,11 +1374,10 @@ async fn motor_task(
                 let mut kin_snap = SHARED_QUAD.lock(|sq| {
                     let s = sq.borrow();
                     let mut k = s.kin;
-                    k.topology_mode = s.topology_mode;
                     k.sensor_map = s.sensor_map;
                     k
                 });
-                kin_snap.coupling_mask = assembly.topology.coupling_mask;
+                kin_snap.coupling_mask = assembly.coupling_mask();
                 table.set_node_id(ACTIVE_NODE_ID.load(Ordering::Relaxed));
                 GLOBAL_STORAGE.lock(|gs| {
                     if let Some(ref mut st) = *gs.borrow_mut() {
@@ -1436,17 +1477,11 @@ async fn motor_task(
             }
 
             let sel = SHARED_QUAD.lock(|s| s.borrow().selected_motor) as usize;
-            let topo_name = match assembly.topology() {
-                TopologyPreset::Four1Dof => "4x1-DOF",
-                TopologyPreset::Two2Dof => "2x2-DOF",
-                TopologyPreset::One1DofOne2Dof => "1x1-DOF+1x2-DOF",
-                TopologyPreset::Two1DofOne2Dof => "2x1-DOF+1x2-DOF",
-                TopologyPreset::Custom => "Custom",
-            };
+            let coupling_mask = assembly.coupling_mask();
 
             rprintln!(
-                "[{}] Mot {}: tgt={:.2} | ang={:.2} ({:.1}°) | vel={:.1} | I={:.1} mA | en={}",
-                topo_name,
+                "[mask=0x{:02X}] Mot {}: tgt={:.2} | ang={:.2} ({:.1}°) | vel={:.1} | I={:.1} mA | en={}",
+                coupling_mask,
                 sel,
                 motor_states[sel].target,
                 shaft_angles[sel],
@@ -1499,17 +1534,22 @@ fn handle_unified_command(
         }
         'K' | 'k' => {
             let payload = trimmed[1..].trim_start();
-            if payload.starts_with('M') || payload.starts_with('m') {
-                let m_arg = payload[1..].trim_start();
-                if let Ok(mode) = m_arg.parse::<u8>() {
-                    let preset = TopologyPreset::from_u8(mode);
-                    assembly.set_topology(preset);
+            if payload.starts_with('X') || payload.starts_with('x') {
+                let x_arg = payload[1..].trim_start();
+                if x_arg.is_empty() {
+                    rprintln!("-> Current coupling mask: 0x{:02X}", assembly.coupling_mask());
+                } else if let Some(value) = parse_coupling_mask_arg(x_arg) {
+                    let mask = clamp_coupling_mask(value);
+                    assembly.set_coupling_mask(mask);
                     SHARED_QUAD.lock(|sq| {
-                        sq.borrow_mut().topology_mode = mode;
+                        let mut s = sq.borrow_mut();
+                        s.coupling_mask = mask;
+                        s.kin.coupling_mask = mask;
                     });
-                    rprintln!("-> Kinematics topology mode set to {} ({:?})", mode, preset);
+                    commander.kinematics.coupling_mask = mask;
+                    rprintln!("-> Coupling mask set to 0x{:02X}", mask);
                 } else {
-                    rprintln!("-> Current topology mode: {}", assembly.topology_mode);
+                    rprintln!("-> Invalid coupling mask '{x_arg}' (expected 0..7 or 0x00..0x07)");
                 }
             } else if payload.starts_with('T') || payload.starts_with('t') {
                 let parts: heapless::Vec<&str, 4> = payload[1..].split_whitespace().collect();
@@ -1557,10 +1597,13 @@ fn handle_unified_command(
             rprintln!("-> Selected motor enabled: {}", en);
         }
         's' => {
-            let (sq, topo) = SHARED_QUAD.lock(|s| (*s.borrow(), assembly.topology()));
+            let sq = SHARED_QUAD.lock(|s| *s.borrow());
             rprintln!("=== FISHYSERVO 4-AXIS STATUS ===");
-            rprintln!("  Topology: {:?} (mode={})", topo, sq.topology_mode);
+            rprintln!("  Coupling Mask: 0x{:02X}", sq.coupling_mask);
             rprintln!("  Sensor Map: {:?}", sq.sensor_map);
+            for (idx, name) in sq.joint_names.iter().enumerate() {
+                rprintln!("  Joint {}: {}", idx, name);
+            }
             for i in 0..4 {
                 let m = &sq.motors[i];
                 rprintln!(
@@ -1577,12 +1620,12 @@ fn handle_unified_command(
         'h' | '?' => {
             rprintln!("Available Commands:");
             rprintln!("  A..D [val]     - Select motor or set target (e.g. 'A 1.57')");
-            rprintln!("  KM <0..3>      - Set topology mode (0=4x1Dof, 1=2x2Dof, 2=1x1+1x2, 3=2x1+1x2)");
+            rprintln!("  KX <mask>      - Set 2-DOF coupling mask (bit0=(0,1), bit1=(2,3), bit2=(1,2))");
             rprintln!("  KT <j> <rad>   - Set joint target position");
             rprintln!("  KA <j>         - Query joint angle");
             rprintln!("  e 1 / 0        - Enable / Disable selected motor");
             rprintln!("  t <val>        - Set target on selected motor");
-            rprintln!("  s              - Print 4-axis multi-topology status");
+            rprintln!("  s              - Print 4-axis joint / coupling status");
         }
         _ => {
             rprintln!("Unknown command: '{}'. Type 'h' for help.", trimmed);
@@ -1675,19 +1718,19 @@ unsafe fn I3C2_ER() {
 }
 
 // ---------------------------------------------------------------------------
-// MultiBus Topology Write Hook (0x78)
+// MultiBus Coupling Mask Write Hook (0xE3)
 // ---------------------------------------------------------------------------
-fn topology_mode_hook<const N: usize, B: RegisterBridge>(
+fn coupling_mask_hook<const N: usize, B: RegisterBridge>(
     _ctx: &mut MultiMotorState<N, B>,
     _offset: u16,
     bytes: &[u8],
 ) -> HookResult {
     if !bytes.is_empty() {
-        let mode = bytes[0];
+        let mask = clamp_coupling_mask(bytes[0]);
         SHARED_QUAD.lock(|s| {
             let mut s = s.borrow_mut();
-            s.topology_mode = mode;
-            s.kin.topology_mode = mode;
+            s.coupling_mask = mask;
+            s.kin.coupling_mask = mask;
         });
         HookResult::Applied
     } else {
@@ -1768,9 +1811,9 @@ fn latch_write_phase_to_shared_quad(target: &mut TargetType) {
 static RW_SYNC_NEEDED: AtomicBool = AtomicBool::new(false);
 
 fn sync_telemetry_into_target(target: &mut TargetType) {
-    let (selected, sq_motors, sq_topo, sq_smap) = SHARED_QUAD.lock(|s| {
+    let (selected, sq_motors, sq_coupling, sq_smap) = SHARED_QUAD.lock(|s| {
         let s = s.borrow();
-        (s.selected_motor, s.motors, s.topology_mode, s.sensor_map)
+        (s.selected_motor, s.motors, s.coupling_mask, s.sensor_map)
     });
     let map = target.server_mut().map_mut();
     let _ = map.handler().set_selected(selected);
@@ -1779,7 +1822,7 @@ fn sync_telemetry_into_target(target: &mut TargetType) {
     }
     if RW_SYNC_NEEDED.swap(false, Ordering::AcqRel) {
         sync_rw_from_bridge_multi(map);
-        let _ = map.set(REG_TOPOLOGY_MODE, &[sq_topo]);
+        let _ = map.set(REG_COUPLING_MASK_OFFSET, &[sq_coupling]);
         let _ = map.set(REG_SENSOR_MAP_MULTIBUS, &sq_smap);
     }
     refresh_telemetry_multi(map);
@@ -1891,6 +1934,25 @@ fn load_boot_config(
     }
     boot_table.set_hardware_uid(&uid);
 
+    // Cold-boot seeding: blank NVM means the compile-time named joint layout in
+    // bsp_generated.rs is authoritative for the coupling mask, sensor routing,
+    // and ControlTable joint names.
+    let blank_nvm = sector15_first_word == 0xFFFF_FFFF;
+    if blank_nvm {
+        let mask = clamp_coupling_mask(crate::bsp::KINEMATICS_COUPLING_MASK);
+        boot_kin.coupling_mask = mask;
+        boot_kin.sensor_map = crate::bsp::KINEMATICS_SENSOR_MAP;
+        boot_table.set_coupling_mask(mask);
+        for (idx, joint) in crate::bsp::KINEMATICS_JOINTS.iter().take(4).enumerate() {
+            boot_table.set_joint_name(idx, joint.name);
+        }
+        rprintln!(
+            "Seeded blank NVM with coupling mask 0x{:02X} and {} named joints",
+            mask,
+            crate::bsp::KINEMATICS_JOINT_COUNT
+        );
+    }
+
     let (active_node_id, id_source) = if mailbox_valid && (0x08..=0x77).contains(&dynamic_node_id) {
         boot_table.set_node_id(dynamic_node_id);
         (dynamic_node_id, "SoftResetMailbox (Tier 1)")
@@ -1945,8 +2007,13 @@ fn load_boot_config(
         let mut sq = sq.borrow_mut();
         sq.motors = initial_motors;
         sq.kin = boot_kin;
-        sq.topology_mode = boot_kin.topology_mode;
+        sq.coupling_mask = clamp_coupling_mask(boot_kin.coupling_mask);
         sq.sensor_map = boot_kin.sensor_map;
+        if blank_nvm {
+            for (idx, joint) in crate::bsp::KINEMATICS_JOINTS.iter().take(4).enumerate() {
+                sq.joint_names[idx] = joint.name;
+            }
+        }
     });
 
     (active_node_id, initial_motors)
@@ -1980,16 +2047,16 @@ fn build_multibus_map(
     register_save_config_hook(&mut multibus_map, multibus_save_config_hook)
         .expect("Failed to register SaveConfig hook");
 
-    // Register TopologyMode RW hook for runtime topology switching
-    register_topology_mode_hook(&mut multibus_map, topology_mode_hook)
-        .expect("Failed to register TopologyMode hook");
+    // Register 0xE3 CouplingMask RW hook for runtime 1-DOF / 2-DOF switching
+    register_coupling_mask_hook(&mut multibus_map, coupling_mask_hook)
+        .expect("Failed to register CouplingMask hook");
 
     // Seed & register SensorMap RW hook for runtime sensor multiplexing
-    let (boot_topo, boot_smap) = SHARED_QUAD.lock(|sq| {
+    let (boot_coupling, boot_smap) = SHARED_QUAD.lock(|sq| {
         let s = sq.borrow();
-        (s.topology_mode, s.sensor_map)
+        (s.coupling_mask, s.sensor_map)
     });
-    let _ = multibus_map.set(REG_TOPOLOGY_MODE, &[boot_topo]);
+    let _ = multibus_map.set(REG_COUPLING_MASK_OFFSET, &[boot_coupling]);
     let _ = multibus_map.set(REG_SENSOR_MAP_MULTIBUS, &boot_smap);
     let _ = multibus_map.set(
         REG_SUPPORTED_SENSORS_MULTIBUS,
@@ -2400,7 +2467,7 @@ pub async fn run(_spawner: Spawner) {
     let rtt_down = channels.down.0;
 
     rprintln!("\r\n=======================================================");
-    rprintln!("     FishyServo Quad H-Bridge Multi-Topology Servo     ");
+    rprintln!("     FishyServo Quad H-Bridge 1-DOF / 2-DOF Servo     ");
     rprintln!("     Microcontroller: STM32H503KBU6 (Arm Cortex-M33)  ");
     rprintln!("     Bridges: A (PA15/PB5), B (PA8/PB15), C (PA6/PA7), D (PA9/PB0)");
     rprintln!("     Sensors: TMAG5273 on I2C1 (PB6/PB7)               ");

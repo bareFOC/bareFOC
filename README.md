@@ -85,10 +85,12 @@ BAREFOC_BOARD=examples/microspora/barefoc.cfg \
 
 After flashing, you do not need to recompile firmware to change:
 - **Bus identity**: `NodeId` and joint names
-- **Actuator topology**: `four_1dof`, `two_2dof`, `one_1dof_one_2dof`, `two_1dof_one_2dof`, and `sensor_map`
-- **Transmissions**: `linear_gear` (gear ratio, backlash, compliance), `coupled_differential` (2x2 matrix), `four_bar_linkage`, `eccentric_cam`, or `lut`
-- **External sensors**: runtime selection from compiled-in `supported` sensors
+- **Joint coupling**: `CouplingMask` (`0xE3`, u8 R/W, default `0x00`) — bit `0x01` couples motors `(0, 1)`, `0x02` couples motors `(2, 3)`, `0x04` couples motors `(1, 2)` as `2dof` joints; uncoupled motors run as `1dof`. Write it over MultiBus `0xE3`, Commander `KX <mask>`, Fibre `servo.assembly.config.coupling_mask`, or `set_coupling_mask(u8)` in `barefoc-master`. `0xE2` is reserved.
+- **Transmissions**: `linear_gear` (gear ratio, backlash, compliance), `differential` (2x2 `diff_matrix`), `four_bar` / `eccentric_cam` (`linkage_lengths`), or `lut`
+- **External sensors**: runtime selection from compiled-in `supported` sensors and `sensor_map`
 - **Tuning & limits**: PID gains, LPF time constants, voltage/current/velocity limits
+
+The joint layout itself is declared at build time as named `[kinematics <name>]` blocks in `barefoc.cfg` (`type: 1dof | 2dof`, `motor`/`motors`, `sensor`/`sensors`, `transmission`, `gear_ratio`, `diff_matrix`, `linkage_lengths`, soft limits). `bare-bsp` derives `KINEMATICS_COUPLING_MASK`, `KINEMATICS_SENSOR_MAP`, and `KINEMATICS_JOINTS` from those blocks and seeds them at boot when NVM flash is blank.
 
 Settings can be applied and saved to non-volatile flash using:
 - **bareConfig Workbench** (Desktop / WebAssembly GUI)

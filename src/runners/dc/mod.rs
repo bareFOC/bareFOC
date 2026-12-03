@@ -33,7 +33,6 @@ use barefoc_stm32::stm32h5::H5FlashStorage;
 use barefoc_stm32::Stm32I2cBusControl;
 use embassy_executor::Spawner;
 use embassy_stm32::adc::{Adc, SampleTime};
-use embassy_stm32::gpio::Output;
 use embassy_stm32::i2c::{Config as I2cConfig, I2c, Master};
 use embassy_stm32::mode::Blocking;
 use embassy_stm32::time::Hertz;
@@ -48,7 +47,8 @@ use commands::handle_unified_command;
         read_internal_temperature, read_soft_reset_mailbox, write_soft_reset_mailbox,
         AssemblyDCMotor, DCMotorType, DcCurrentSense, DcSensor, EmbassyClock, MotorSensorType,
         SharedServoState, SoftResetMailbox, Stm32AdcPin, ACTIVE_NODE_ID, BOOT_GUARD_CLEARED,
-        CLOCK, GLOBAL_ADC, GLOBAL_STORAGE, I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE, REQUEST_CANBOOT,
+        CLOCK, GLOBAL_ADC, GLOBAL_STORAGE, HOST_BUS_LAST_MS, HOST_BUS_SEEN, I3C2_BUS_HEALTHY,
+        I3C_TARGET_ALIVE, REQUEST_CANBOOT,
         RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED, SHARED_CONTROL_TABLE, SHARED_DC, TMAG_DETECTED,
         UID_BASE,
     };
@@ -238,7 +238,6 @@ fn load_boot_config(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn init_board_and_motors(
-    leds: crate::bsp::embassy_bsp::StatusLedPeripherals,
     gd: crate::bsp::embassy_bsp::DcMotorDriverPeripherals,
     vbus_adc: crate::bsp::embassy_bsp::VbusAdcPeripherals,
     sbus: crate::bsp::embassy_bsp::SensorBusPeripherals,
@@ -247,12 +246,9 @@ fn init_board_and_motors(
 ) -> (
     &'static mut [DCMotorType; N_MOTORS],
     Stm32I2cBusControl,
-    Option<Output<'static>>,
-    Option<Output<'static>>,
     bool,
     Stm32AdcPin,
 ) {
-    let (led_r, mut led_b) = crate::bsp::embassy_bsp::take_status_led_pair!(leds);
 
     let (mut drivers, adc_pins) =
         crate::bsp::embassy_bsp::build_dc_drivers!(gd, crate::bsp::PWM_FREQUENCY_HZ);
@@ -399,13 +395,7 @@ fn init_board_and_motors(
         table.write_f32(REG_PRESENT_POSITION, ang0);
     });
 
-    if let Some(ref mut lb) = led_b {
-        lb.set_high();
-    }
-    let elapsed_ms = Instant::now()
-        .checked_duration_since(boot_start)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let elapsed_ms = boot_start.elapsed().as_millis() as u32;
     rprintln!("Boot: {}m {}ms", N_MOTORS, elapsed_ms);
 
     let motors_ref = unsafe {
@@ -413,20 +403,25 @@ fn init_board_and_motors(
         ptr.write(motors_arr);
         &mut *ptr
     };
-    (motors_ref, i2c1_bus, led_b, led_r, has_sensor, vsens_pin)
+    (motors_ref, i2c1_bus, has_sensor, vsens_pin)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn motor_task(
     motors: &'static mut [DCMotorType; N_MOTORS],
     mut i2c1_bus: Stm32I2cBusControl,
-    mut led_b: Option<Output<'static>>,
-    mut led_r: Option<Output<'static>>,
+    leds: crate::bsp::embassy_bsp::StatusLedPeripherals,
     has_sensor: bool,
     mut down: DownChannel,
     mut uart: Option<Uart<'static, Blocking>>,
     mut vsens_pin: Stm32AdcPin,
 ) {
+    let (mut universal_led, power_led, mut comm_led) =
+        crate::bsp::embassy_bsp::take_status_indicators!(leds);
+    if let Some(mut pled) = power_led {
+        pled.set_on();
+        core::mem::forget(pled);
+    }
     TMAG_DETECTED.store(has_sensor, Ordering::Relaxed);
     let mut ticker = Ticker::every(Duration::from_millis(1));
     let mut loop_count: u32 = 0;
@@ -906,14 +901,6 @@ async fn motor_task(
                     barefoc_stm32::bootloader::default_target(),
                 );
             }
-
-            if let Some(ref mut lr) = led_r {
-                if table.hardware_error_status() != 0 {
-                    lr.set_low();
-                } else {
-                    lr.set_high();
-                }
-            }
         });
 
         let ct_err = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().hardware_error_status());
@@ -966,22 +953,22 @@ async fn motor_task(
             }
         }
 
+        if let Some(ref mut cled) = comm_led {
+            let now_ms = Instant::now().as_millis() as u32;
+            let connected = HOST_BUS_SEEN.load(Ordering::Relaxed)
+                && now_ms.wrapping_sub(HOST_BUS_LAST_MS.load(Ordering::Relaxed)) < 1500;
+            let phase = now_ms % 1000;
+            cled.set(connected && (phase < 80 || (180..260).contains(&phase)));
+        }
+
         let any_enabled = motors.iter().any(|m| m.enabled != 0);
         let log_interval = if any_enabled { 100 } else { 500 };
         if loop_count % log_interval == 0 {
-            if TMAG_DETECTED.load(Ordering::Relaxed) {
-                if let Some(ref mut lb) = led_b {
-                    lb.set_low();
-                }
-                if let Some(ref mut lr) = led_r {
-                    lr.set_high();
-                }
-            } else {
-                if let Some(ref mut lr) = led_r {
-                    lr.toggle();
-                }
-                if let Some(ref mut lb) = led_b {
-                    lb.set_high();
+            if let Some(ref mut uled) = universal_led {
+                if !TMAG_DETECTED.load(Ordering::Relaxed) || ct_err != 0 {
+                    uled.toggle();
+                } else {
+                    uled.set_off();
                 }
             }
 
@@ -1131,14 +1118,23 @@ pub async fn run(_spawner: Spawner) {
     let vbus_adc = crate::bsp::embassy_bsp::take_vbus_adc_peripherals!(p);
     let sbus = crate::bsp::embassy_bsp::take_sensor_bus_peripherals!(p);
 
-    let (motors_ref, i2c1_bus, led_b, led_r, has_sensor, vsens_pin) = init_board_and_motors(
-        leds,
-        gd,
-        vbus_adc,
-        sbus,
-        &initial_motors,
-        boot_start,
-    );
+    let (motors_ref, i2c1_bus, has_sensor, vsens_pin) =
+        init_board_and_motors(
+            gd,
+            vbus_adc,
+            sbus,
+            &initial_motors,
+            boot_start,
+        );
     rprintln!("System running.");
-    motor_task(motors_ref, i2c1_bus, led_b, led_r, has_sensor, rtt_down, uart, vsens_pin).await;
+    motor_task(
+        motors_ref,
+        i2c1_bus,
+        leds,
+        has_sensor,
+        rtt_down,
+        uart,
+        vsens_pin,
+    )
+    .await;
 }

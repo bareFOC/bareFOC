@@ -666,8 +666,11 @@ pub async fn run(_spawner: Spawner) {
     crate::bsp::embassy_bsp::apply_initial_pins!(p);
 
     let leds = crate::bsp::embassy_bsp::take_status_led_peripherals!(p);
-    let mut led_r = Output::new(leds.led0, Level::Low, Speed::Low);
-    let mut led_b = Output::new(leds.led1, Level::Low, Speed::Low);
+    let (mut universal_led, mut power_led, mut comm_led) =
+        crate::bsp::embassy_bsp::take_status_indicators!(leds);
+    if let Some(ref mut pled) = power_led {
+        pled.set_on();
+    }
 
     #[cfg(not(feature = "uart"))]
     let mut i2c_cfg = embassy_stm32::i2c::Config::default();
@@ -1323,7 +1326,9 @@ pub async fn run(_spawner: Spawner) {
                     demo_active = !demo_active;
                     demo_state = if demo_active { 1 } else { 0 };
                     demo_wait = 0.0;
-                    led_b.set_low();
+                    if let Some(ref mut cled) = comm_led {
+                        cled.set_off();
+                    }
                     creply!("[CMD] DEMO {}", if demo_active { "START +360/-360" } else { "STOP" });
                 }
                 b'j' if !armed => {
@@ -1575,7 +1580,9 @@ pub async fn run(_spawner: Spawner) {
                     applied_voltage = 0.0;
                     driver.set_pwm(0.0, 0.0, 0.0);
                     driver.disable();
-                    led_r.set_low();
+                    if let Some(ref mut uled) = universal_led {
+                    uled.set_off();
+                }
                     RUN_STATE.store(0, Ordering::Relaxed);
                     creply!("[CMD] STOPPED");
                     #[cfg(feature = "uart")]
@@ -2163,7 +2170,9 @@ pub async fn run(_spawner: Spawner) {
                 mode = 0;
                 applied_voltage = 0.0;
                 RUN_STATE.store(0, Ordering::Relaxed);
-                led_r.set_low();
+                if let Some(ref mut uled) = universal_led {
+                    uled.set_off();
+                }
                 table_set!(0x02, &[0u8]);
             }
         }
@@ -2216,7 +2225,9 @@ pub async fn run(_spawner: Spawner) {
                 mode = 0;
                 applied_voltage = 0.0;
                 RUN_STATE.store(0, Ordering::Relaxed);
-                led_r.set_low();
+                if let Some(ref mut uled) = universal_led {
+                    uled.set_off();
+                }
                 table_set!(0x02, &[0u8]);
                 if demo_active {
                     if demo_state == 1 {
@@ -2361,7 +2372,9 @@ pub async fn run(_spawner: Spawner) {
                 let _ = i2c_target.server_mut().map_mut().set(0x02, &[0u8]);
                 driver.set_pwm(0.0, 0.0, 0.0);
                 driver.disable();
-                led_r.set_low();
+                if let Some(ref mut uled) = universal_led {
+                    uled.set_off();
+                }
                 RUN_STATE.store(0, Ordering::Relaxed);
                 FAULT_CODE.store(fault, Ordering::Relaxed);
                 rprintln!("[FAULT {}] -> disarmed", fault);

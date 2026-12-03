@@ -36,7 +36,11 @@ pub async fn run(_spawner: Spawner) {
 
     // Status LED and CAN transceiver enable (typed from barefoc.toml)
     let leds = crate::bsp::embassy_bsp::take_status_led_peripherals!(p);
-    let mut led = Output::new(leds.led0, Level::High, Speed::Low);
+    let (mut universal_led, mut power_led, _comm_led) =
+        crate::bsp::embassy_bsp::take_status_indicators!(leds);
+    if let Some(ref mut pled) = power_led {
+        pled.set_on();
+    }
     let comm = crate::bsp::embassy_bsp::take_comm_peripherals!(p);
     let _can_en = Output::new(comm.can_enable, Level::High, Speed::Low);
 
@@ -148,7 +152,9 @@ pub async fn run(_spawner: Spawner) {
 
         tick = tick.wrapping_add(1);
         if tick % 2000 == 0 {
-            led.toggle();
+            if let Some(ref mut uled) = universal_led {
+                uled.toggle();
+            }
             let raw_v = adc.blocking_read(&mut vsens_pin, sample_time);
             let v_now = (raw_v as f32 / 4095.0) * VREF * crate::bsp::VBUS_DIVIDER_SCALE;
             rprintln!(

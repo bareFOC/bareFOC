@@ -17,13 +17,17 @@ pub async fn run(_spawner: Spawner) {
 
     let _gd = crate::bsp::embassy_bsp::take_stepper_driver_peripherals!(p);
     let leds = crate::bsp::embassy_bsp::take_status_led_peripherals!(p);
-    let (mut led_r, _) = crate::bsp::embassy_bsp::take_status_led_pair!(leds);
+    let (mut universal_led, mut power_led, _comm_led) =
+        crate::bsp::embassy_bsp::take_status_indicators!(leds);
+    if let Some(ref mut pled) = power_led {
+        pled.set_on();
+    }
 
     let mut ticker = Ticker::every(Duration::from_millis(500));
     loop {
         ticker.next().await;
-        if let Some(ref mut lr) = led_r {
-            lr.toggle();
+        if let Some(ref mut uled) = universal_led {
+            uled.toggle();
         }
     }
 }

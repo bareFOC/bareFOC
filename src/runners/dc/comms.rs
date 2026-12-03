@@ -29,11 +29,20 @@ use rtt_target::rprintln;
 
 use super::state::{
     clamp_coupling_mask, write_soft_reset_mailbox, SharedServoState, SoftResetMailbox,
-    ACTIVE_NODE_ID, I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE, REQUEST_CANBOOT, RW_SYNC_NEEDED,
-    SAVE_CONFIG_REQUESTED, SCAN_RESULTS_DIRTY, SCAN_SENSORS_REQUESTED, SHARED_CONTROL_TABLE,
-    SHARED_DC,
+    ACTIVE_NODE_ID, HOST_BUS_LAST_MS, HOST_BUS_SEEN, I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE,
+    REQUEST_CANBOOT, RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED, SCAN_RESULTS_DIRTY,
+    SCAN_SENSORS_REQUESTED, SHARED_CONTROL_TABLE, SHARED_DC,
 };
 use crate::bsp::N_MOTORS;
+
+#[inline(always)]
+fn record_host_bus_activity() {
+    HOST_BUS_LAST_MS.store(
+        embassy_time::Instant::now().as_millis() as u32,
+        Ordering::Relaxed,
+    );
+    HOST_BUS_SEEN.store(true, Ordering::Relaxed);
+}
 
 pub const REG_SAVE_CONFIG_MULTIBUS: u16 = barefoc_multibus::REG_SAVE_CONFIG;
 pub const REG_SENSOR_MAP_MULTIBUS: u16 = barefoc_multibus::REG_SENSOR_MAP;
@@ -177,9 +186,13 @@ unsafe fn service_i3c2_isr() {
                 }
             }
             Ok(ServiceOutcome::WritePhase { .. }) => {
+                record_host_bus_activity();
                 latch_write_phase_to_shared_dc(target.server_mut().map_mut());
             }
-            Ok(ServiceOutcome::WriteRejected { .. }) | Ok(ServiceOutcome::ReadPhase { .. }) => {}
+            Ok(ServiceOutcome::ReadPhase { .. }) => {
+                record_host_bus_activity();
+            }
+            Ok(ServiceOutcome::WriteRejected { .. }) => {}
             Err(_) => break,
         }
     }
@@ -557,9 +570,13 @@ unsafe fn service_i2c2_isr() {
         match target.service_once::<embassy_stm32::peripherals::I2C2>() {
             Ok(ServiceOutcome::Idle) => break,
             Ok(ServiceOutcome::WritePhase { .. }) => {
+                record_host_bus_activity();
                 latch_write_phase_to_shared_dc(target.server_mut().map_mut());
             }
-            Ok(ServiceOutcome::WriteRejected { .. }) | Ok(ServiceOutcome::ReadPhase { .. }) => {}
+            Ok(ServiceOutcome::ReadPhase { .. }) => {
+                record_host_bus_activity();
+            }
+            Ok(ServiceOutcome::WriteRejected { .. }) => {}
             Err(_) => {
                 reset_i2c2(false);
                 break;

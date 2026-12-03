@@ -1,5 +1,5 @@
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use barefoc_core::common::time::Clock;
 use barefoc_core::control_table::ControlTable;
@@ -27,8 +27,12 @@ use crate::bsp::{N_JOINTS, N_MOTORS, N_SENSORS};
 
 pub static TMAG_DETECTED: AtomicBool = AtomicBool::new(false);
 pub static SAVE_CONFIG_REQUESTED: AtomicBool = AtomicBool::new(false);
+pub static SCAN_SENSORS_REQUESTED: AtomicBool = AtomicBool::new(false);
+pub static SCAN_RESULTS_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static I3C_TARGET_ALIVE: AtomicBool = AtomicBool::new(false);
 pub static I3C2_BUS_HEALTHY: AtomicBool = AtomicBool::new(true);
+pub static HOST_BUS_SEEN: AtomicBool = AtomicBool::new(false);
+pub static HOST_BUS_LAST_MS: AtomicU32 = AtomicU32::new(0);
 pub static BOOT_GUARD_CLEARED: AtomicBool = AtomicBool::new(false);
 pub static RW_SYNC_NEEDED: AtomicBool = AtomicBool::new(false);
 

@@ -117,18 +117,11 @@ pub fn handle_unified_command(
         }
         's' => {
             let dc = SHARED_DC.lock(|s| *s.borrow());
-            rprintln!("=== {} ({}-AXIS DC) STATUS ===", crate::bsp::BOARD_NAME, N_MOTORS);
-            rprintln!("  Coupling Mask: 0x{:02X}", dc.coupling_mask);
-            rprintln!("  Sensor Map: {:?}", dc.sensor_map);
-            for (idx, name) in dc.joint_names.iter().enumerate() {
-                if !name.is_empty() {
-                    rprintln!("  Joint {}: {}", idx, name);
-                }
-            }
+            rprintln!("{} ({}m) mask=0x{:02X}", crate::bsp::BOARD_NAME, N_MOTORS, dc.coupling_mask);
             for i in 0..N_MOTORS {
                 let m = &dc.motors[i];
                 rprintln!(
-                    "  Motor {}: en={}, tgt={} mrad, ang={} mrad, vel={} mrad/s, I={} mA",
+                    "m{}: en={} t={} a={} v={} I={}",
                     i,
                     m.enabled,
                     (m.target * 1000.0) as i32,
@@ -139,17 +132,10 @@ pub fn handle_unified_command(
             }
         }
         'h' | '?' => {
-            rprintln!("Available Commands:");
-            rprintln!("  A.. [val]      - Select motor or set target (e.g. 'A 1.57')");
-            rprintln!("  KX <mask>      - Set 2-DOF coupling mask (bit0=(0,1), bit1=(2,3), bit2=(1,2))");
-            rprintln!("  KT <j> <rad>   - Set joint target position");
-            rprintln!("  KA <j>         - Query joint angle");
-            rprintln!("  e 1 / 0        - Enable / Disable selected motor");
-            rprintln!("  t <val>        - Set target on selected motor");
-            rprintln!("  s              - Print {}-axis joint / coupling status", N_MOTORS);
+            rprintln!("Cmds: A.. [v] | KX <m> | KT <j> <r> | KA <j> | e 1/0 | t <v> | s");
         }
         _ => {
-            rprintln!("Unknown command: '{}'. Type 'h' for help.", trimmed);
+            rprintln!("Unknown: '{}'", trimmed);
         }
     }
 }

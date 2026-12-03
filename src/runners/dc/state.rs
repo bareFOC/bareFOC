@@ -884,6 +884,16 @@ pub enum DcCurrentSense {
 }
 
 impl DcCurrentSense {
+    pub fn has_current_sense(&self) -> bool {
+        !matches!(self, Self::Dummy(_))
+    }
+
+    pub fn set_sign(&mut self, sign: f32) {
+        if let Self::Mirror(cs) = self {
+            cs.set_sign(sign);
+        }
+    }
+
     pub fn get_current_magnitude(&mut self) -> f32 {
         match self {
             Self::Mirror(cs) => cs.get_current_magnitude(),
@@ -944,6 +954,18 @@ impl<'a> MotorControl<EmbassyClock> for AssemblyDCMotor<'a> {
     }
 
     fn move_motor(&mut self, target: f32, _clock: &EmbassyClock) {
+        let sign = if self.0.voltage.q < -0.01 {
+            -1.0
+        } else if self.0.voltage.q > 0.01 {
+            1.0
+        } else if target < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        if let Some(cs) = self.0.current_sense_mut() {
+            cs.set_sign(sign);
+        }
         self.0.move_motor(target);
     }
 

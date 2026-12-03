@@ -313,6 +313,11 @@ fn sync_telemetry_into_target(map: &mut TargetMap) {
         sync_rw_from_bridge_multi(map);
         let _ = map.set(REG_COUPLING_MASK_OFFSET, &[dc_coupling]);
         let _ = map.set(REG_SENSOR_MAP_MULTIBUS, &dc_smap);
+        let sel = (selected as usize).min(N_MOTORS - 1);
+        let _ = map.set(
+            barefoc_drivers::comms::registers::RegisterId::CalibCommand.aligned_offset(),
+            &[dc_motors[sel].calib_cmd],
+        );
     }
     if SCAN_RESULTS_DIRTY.swap(false, Ordering::AcqRel) {
         use barefoc_drivers::comms::registers::RegisterId;

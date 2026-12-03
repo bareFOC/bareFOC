@@ -75,7 +75,16 @@ pub fn handle_unified_command(
                     }
                 }
             } else {
-                let _ = KinematicsCommander::handle(&mut commander.kinematics, payload);
+                if KinematicsCommander::handle(&mut commander.kinematics, payload).is_ok()
+                    && (payload.starts_with('C') || payload.starts_with('c'))
+                {
+                    let cmd = commander.kinematics.calib_cmd;
+                    SHARED_DC.lock(|dc| {
+                        let mut s = dc.borrow_mut();
+                        let sel = (s.selected_motor as usize).min(N_MOTORS - 1);
+                        s.motors[sel].calib_cmd = cmd;
+                    });
+                }
             }
         }
         't' => {

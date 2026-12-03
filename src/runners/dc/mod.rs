@@ -18,7 +18,15 @@ use barefoc_core::control_table::{
 };
 use barefoc_core::DiscoveredSensor;
 use barefoc_core::current_sense::current_mirror::CurrentMirrorSense;
+#[cfg(kinematics_2dof)]
+use barefoc_core::control_table::COUPLING_PAIRS;
+#[cfg(kinematics_2dof)]
+use barefoc_core::kinematics::calibration::{
+    Autonomous2DCalibrator, Calib2DConfig, Calib2DResult, CalibCommand,
+};
 use barefoc_core::kinematics::calibration::{AutonomousCalibrator, CalibrationConfig};
+#[cfg(kinematics_2dof)]
+use barefoc_core::kinematics::{BoundaryLut2D, CoupledDifferential, Transmission};
 use barefoc_core::kinematics::{ActuatorAssembly, DynamicTransmission, MotorControl};
 use barefoc_core::motor::dc::{DCMotor, DummyCurrentSense, DummySensor};
 use barefoc_core::motor::enums::{MotionControlType, TorqueControlType};
@@ -61,6 +69,75 @@ static mut ASSEMBLY_STORE: core::mem::MaybeUninit<ActuatorAssembly<N_MOTORS, N_S
     core::mem::MaybeUninit::uninit();
 static mut COMMANDER_STORE: core::mem::MaybeUninit<CommanderNAxis<N_MOTORS, EmbassyClock>> =
     core::mem::MaybeUninit::uninit();
+
+#[cfg(kinematics_2dof)]
+fn resolve_2dof_pair(coupling_mask: u8, preferred_motor: Option<usize>) -> Option<(usize, usize)> {
+    if let Some(m) = preferred_motor {
+        for &(bit, a, b) in &COUPLING_PAIRS {
+            let ia = a as usize;
+            let ib = b as usize;
+            if (coupling_mask & bit) != 0 && ia < N_MOTORS && ib < N_MOTORS && (ia == m || ib == m)
+            {
+                return Some((ia, ib));
+            }
+        }
+    }
+    for &(bit, a, b) in &COUPLING_PAIRS {
+        let ia = a as usize;
+        let ib = b as usize;
+        if (coupling_mask & bit) != 0 && ia < N_MOTORS && ib < N_MOTORS {
+            return Some((ia, ib));
+        }
+    }
+    None
+}
+
+#[cfg(kinematics_2dof)]
+fn split_pair_mut<T>(slice: &mut [T], ia: usize, ib: usize) -> (&mut T, &mut T) {
+    if ia < ib {
+        let (left, right) = slice.split_at_mut(ib);
+        (&mut left[ia], &mut right[0])
+    } else {
+        let (left, right) = slice.split_at_mut(ia);
+        (&mut right[0], &mut left[ib])
+    }
+}
+
+#[cfg(kinematics_2dof)]
+fn clear_all_calib_cmds() {
+    SHARED_DC.lock(|dc| {
+        let mut s = dc.borrow_mut();
+        for m in s.motors.iter_mut() {
+            m.calib_cmd = 0;
+        }
+    });
+    RW_SYNC_NEEDED.store(true, Ordering::Release);
+}
+
+#[cfg(kinematics_2dof)]
+fn apply_calib2d_result(
+    res: &Calib2DResult<MAX_FLASH_LUT_POINTS>,
+    boundary_lut: &mut BoundaryLut2D<MAX_FLASH_LUT_POINTS>,
+) {
+    SHARED_DC.lock(|dc| {
+        let mut s = dc.borrow_mut();
+        s.kin.boundary_enabled = true;
+        s.kin.homing_mode = res.homing_mode as u8;
+        s.kin.boundary_center = res.boundary.center;
+        s.kin.boundary_margin = res.boundary.margin;
+        s.kin.boundary_r_max = res.boundary.r_max;
+        s.kin.m_zero = res.m_zero;
+        s.kin.corner_phi = res.corner_phi;
+        s.kin.corner_stop = res.corner_stop;
+        s.calib_2d_progress = MAX_FLASH_LUT_POINTS as u8;
+        for m in s.motors.iter_mut() {
+            m.calib_cmd = 0;
+        }
+    });
+    *boundary_lut = res.boundary;
+    RW_SYNC_NEEDED.store(true, Ordering::Release);
+    SAVE_CONFIG_REQUESTED.store(true, Ordering::Relaxed);
+}
 
 #[inline(never)]
 fn load_boot_config(
@@ -436,6 +513,15 @@ async fn motor_task(
     });
     let mut calibrators: [AutonomousCalibrator; N_MOTORS] =
         core::array::from_fn(|_| AutonomousCalibrator::new(CalibrationConfig::default()));
+    #[cfg(kinematics_2dof)]
+    let mut calib2d =
+        Autonomous2DCalibrator::<MAX_FLASH_LUT_POINTS>::new(Calib2DConfig::default());
+    #[cfg(kinematics_2dof)]
+    let mut calib2d_pair: Option<(usize, usize)> = None;
+    #[cfg(kinematics_2dof)]
+    let mut calib2d_m_min = [0.0f32; 2];
+    #[cfg(kinematics_2dof)]
+    let mut calib2d_m_max = [0.0f32; 2];
     let mut last_bus_voltage: f32 = crate::bsp::DEFAULT_VOLTAGE_LIMIT;
     let mut last_mcu_temp: f32 = 25.0;
     let mut last_currents_a: [f32; N_MOTORS] = [0.0; N_MOTORS];
@@ -497,6 +583,16 @@ async fn motor_task(
     let mut last_kin: KinematicsFlashConfig = SHARED_DC.lock(|s| s.borrow().kin);
     let mut _dyn_tx: DynamicTransmission<MAX_FLASH_LUT_POINTS> =
         build_dynamic_transmission(&last_kin);
+    #[cfg(kinematics_2dof)]
+    let mut boundary_lut: BoundaryLut2D<MAX_FLASH_LUT_POINTS> = if last_kin.boundary_enabled {
+        BoundaryLut2D::new(
+            last_kin.boundary_center,
+            last_kin.boundary_r_max,
+            last_kin.boundary_margin,
+        )
+    } else {
+        BoundaryLut2D::disabled()
+    };
     let mut last_table_coupling = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().coupling_mask());
 
     rprintln!(
@@ -545,6 +641,18 @@ async fn motor_task(
         if kin != last_kin {
             last_kin = kin;
             _dyn_tx = build_dynamic_transmission(&kin);
+            #[cfg(kinematics_2dof)]
+            {
+                boundary_lut = if kin.boundary_enabled {
+                    BoundaryLut2D::new(
+                        kin.boundary_center,
+                        kin.boundary_r_max,
+                        kin.boundary_margin,
+                    )
+                } else {
+                    BoundaryLut2D::disabled()
+                };
+            }
             assembly.outer_downsample = (kin.outer_downsample as u32).max(1);
             if let Some(j0) = assembly.joints.get_mut(0) {
                 j0.gear_ratio = kin.gear_ratio;
@@ -586,6 +694,112 @@ async fn motor_task(
                 }
             } else {
                 last_sensor_cfg = target_sensor_cfg;
+            }
+        }
+
+        let mut motor_states = motor_states;
+        #[cfg(kinematics_2dof)]
+        let diff_tx = CoupledDifferential::from_matrix([
+            [kin.diff_matrix[0], kin.diff_matrix[1]],
+            [kin.diff_matrix[2], kin.diff_matrix[3]],
+        ]);
+        #[cfg(kinematics_2dof)]
+        {
+            for i in 0..N_MOTORS {
+                let cmd = motor_states[i].calib_cmd;
+                match cmd {
+                    9 if !calib2d.is_star_scan_active() && !calib2d.is_freedrive_active() => {
+                        if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, Some(i)) {
+                            let _ = calib2d.handle_command(CalibCommand::StartAutonomous2D);
+                            if calib2d
+                                .start_star_scan(
+                                    [motors[ia].shaft_angle(), motors[ib].shaft_angle()],
+                                    &diff_tx,
+                                    CLOCK.now_us(),
+                                )
+                                .is_ok()
+                            {
+                                calib2d_pair = Some((ia, ib));
+                                SHARED_DC.lock(|dc| {
+                                    let mut s = dc.borrow_mut();
+                                    s.calib_2d_progress = 0;
+                                    s.motors[ia].enabled = true;
+                                    s.motors[ib].enabled = true;
+                                    s.motors[ia].controller_mode = 0;
+                                    s.motors[ib].controller_mode = 0;
+                                });
+                                motor_states[ia].enabled = true;
+                                motor_states[ib].enabled = true;
+                                motor_states[ia].controller_mode = 0;
+                                motor_states[ib].controller_mode = 0;
+                                rprintln!("2D star-scan started on ({}, {})", ia, ib);
+                            } else {
+                                clear_all_calib_cmds();
+                                motor_states[i].calib_cmd = 0;
+                            }
+                        } else {
+                            clear_all_calib_cmds();
+                            motor_states[i].calib_cmd = 0;
+                        }
+                    }
+                    10 if !calib2d.is_star_scan_active() && !calib2d.is_freedrive_active() => {
+                        if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, Some(i)) {
+                            let init_m = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
+                            let j0 = diff_tx.forward(&init_m);
+                            let _ = calib2d.handle_command(CalibCommand::StartFreedrive2D);
+                            calib2d.start_freedrive(j0);
+                            calib2d_m_min = init_m;
+                            calib2d_m_max = init_m;
+                            calib2d_pair = Some((ia, ib));
+                            SHARED_DC.lock(|dc| {
+                                let mut s = dc.borrow_mut();
+                                s.calib_2d_progress = 0;
+                                s.motors[ia].enabled = false;
+                                s.motors[ib].enabled = false;
+                            });
+                            motor_states[ia].enabled = false;
+                            motor_states[ib].enabled = false;
+                            rprintln!("2D freedrive started on ({}, {})", ia, ib);
+                        } else {
+                            clear_all_calib_cmds();
+                            motor_states[i].calib_cmd = 0;
+                        }
+                    }
+                    2 | 8 if calib2d.is_star_scan_active() || calib2d.is_freedrive_active() => {
+                        let _ = calib2d.handle_command(if cmd == 2 {
+                            CalibCommand::Abort
+                        } else {
+                            CalibCommand::Reset
+                        });
+                        if let Some((ia, ib)) = calib2d_pair.take() {
+                            SHARED_DC.lock(|dc| {
+                                let mut s = dc.borrow_mut();
+                                s.motors[ia].enabled = false;
+                                s.motors[ib].enabled = false;
+                                s.calib_2d_progress = 0;
+                            });
+                            motor_states[ia].enabled = false;
+                            motor_states[ib].enabled = false;
+                        }
+                        clear_all_calib_cmds();
+                        motor_states[i].calib_cmd = 0;
+                        rprintln!("2D calibration aborted");
+                    }
+                    7 if calib2d.is_freedrive_active() => {
+                        if let Some((ia, ib)) = calib2d_pair.take() {
+                            let travel = [
+                                calib2d_m_max[0] - calib2d_m_min[0],
+                                calib2d_m_max[1] - calib2d_m_min[1],
+                            ];
+                            let m_zero = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
+                            let res = calib2d.finish_freedrive(m_zero, false, travel);
+                            apply_calib2d_result(&res, &mut boundary_lut);
+                            motor_states[i].calib_cmd = 0;
+                            rprintln!("2D freedrive saved");
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -683,6 +897,14 @@ async fn motor_task(
             });
 
             mot.voltage_limit = safety_out.effective_voltage_limit;
+            #[cfg(kinematics_2dof)]
+            if calib2d.is_star_scan_active() {
+                if let Some((ia, ib)) = calib2d_pair {
+                    if i == ia || i == ib {
+                        mot.voltage_limit = mot.voltage_limit.min(calib2d.config.probe_limit);
+                    }
+                }
+            }
             clamped_targets[i] = safety_out.clamped_target;
             safety_faults[i] = safety_out.fault_flags;
 
@@ -727,6 +949,89 @@ async fn motor_task(
             }
         }
 
+        #[cfg(kinematics_2dof)]
+        if boundary_lut.enabled
+            && coupling_mask != 0
+            && !calib2d.is_star_scan_active()
+            && !calib2d.is_freedrive_active()
+        {
+            if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, None) {
+                let clamped = boundary_lut.clamp([joint_targets[ia], joint_targets[ib]]);
+                assembly.set_joint_target(ia, clamped[0]);
+                assembly.set_joint_target(ib, clamped[1]);
+            }
+        }
+
+        #[cfg(kinematics_2dof)]
+        if calib2d.is_star_scan_active() {
+            if let Some((ia, ib)) = calib2d_pair {
+                let step_res = {
+                    let (m1, m2) = split_pair_mut(motors, ia, ib);
+                    let mut w1 = AssemblyDCMotor(m1);
+                    let mut w2 = AssemblyDCMotor(m2);
+                    calib2d.step_star_scan(&mut w1, &mut w2, &diff_tx, &CLOCK, false)
+                };
+                match step_res {
+                    Ok(None) => {
+                        let ray = calib2d.current_ray;
+                        SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = ray);
+                    }
+                    Ok(Some(res)) => {
+                        apply_calib2d_result(&res, &mut boundary_lut);
+                        calib2d_pair = None;
+                        rprintln!("2D star-scan done");
+                    }
+                    Err(_) => {
+                        motors[ia].disable();
+                        motors[ib].disable();
+                        SHARED_DC.lock(|dc| {
+                            let mut s = dc.borrow_mut();
+                            s.motors[ia].enabled = false;
+                            s.motors[ib].enabled = false;
+                        });
+                        clear_all_calib_cmds();
+                        calib2d_pair = None;
+                        rprintln!("2D star-scan error");
+                    }
+                }
+                for k in 0..N_MOTORS {
+                    if k != ia && k != ib {
+                        motors[k].move_motor(clamped_targets[k]);
+                    }
+                }
+            }
+        } else if calib2d.is_freedrive_active() {
+            if let Some((ia, ib)) = calib2d_pair {
+                let ma = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
+                for idx in 0..2 {
+                    if ma[idx] < calib2d_m_min[idx] {
+                        calib2d_m_min[idx] = ma[idx];
+                    }
+                    if ma[idx] > calib2d_m_max[idx] {
+                        calib2d_m_max[idx] = ma[idx];
+                    }
+                }
+                calib2d.sample_freedrive(diff_tx.forward(&ma));
+                let cnt = calib2d.freedrive_populated_count();
+                SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = cnt);
+                for k in 0..N_MOTORS {
+                    if k != ia && k != ib {
+                        motors[k].move_motor(clamped_targets[k]);
+                    }
+                }
+            }
+        } else {
+            let mut wrapped: [AssemblyDCMotor<'_>; N_MOTORS] = motors.each_mut().map(AssemblyDCMotor);
+            if assembly.coupling_mask() == 0 {
+                for i in 0..N_MOTORS {
+                    wrapped[i].move_motor(clamped_targets[i], &CLOCK);
+                }
+            } else {
+                assembly.step_motors(&mut wrapped, &CLOCK);
+            }
+        }
+
+        #[cfg(not(kinematics_2dof))]
         {
             let mut wrapped: [AssemblyDCMotor<'_>; N_MOTORS] = motors.each_mut().map(AssemblyDCMotor);
             if assembly.coupling_mask() == 0 {

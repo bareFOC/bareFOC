@@ -897,7 +897,16 @@ async fn motor_task(
                 });
                 mot.enable();
             } else if !s.enabled && mot.enabled != 0 {
-                mot.disable();
+                #[cfg(kinematics_2dof)]
+                let calib_owns = calib2d.is_star_scan_active()
+                    && calib2d_pair
+                        .map(|(ia, ib)| i == ia || i == ib)
+                        .unwrap_or(false);
+                #[cfg(not(kinematics_2dof))]
+                let calib_owns = false;
+                if !calib_owns {
+                    mot.disable();
+                }
             }
 
             mot.velocity_limit = s.velocity_limit;

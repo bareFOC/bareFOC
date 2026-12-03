@@ -205,9 +205,11 @@ unsafe fn service_i3c2_isr() {
                     break;
                 }
             }
-            Ok(ServiceOutcome::WritePhase { .. }) => {
+            Ok(ServiceOutcome::WritePhase { bytes }) => {
                 record_host_bus_activity();
-                latch_write_phase_to_shared_dc(target.server_mut().map_mut());
+                if bytes > 2 {
+                    latch_write_phase_to_shared_dc(target.server_mut().map_mut());
+                }
             }
             Ok(ServiceOutcome::ReadPhase { .. }) => {
                 record_host_bus_activity();
@@ -605,9 +607,11 @@ unsafe fn service_i2c2_isr() {
     for _ in 0..16 {
         match target.service_once::<embassy_stm32::peripherals::I2C2>() {
             Ok(ServiceOutcome::Idle) => break,
-            Ok(ServiceOutcome::WritePhase { .. }) => {
+            Ok(ServiceOutcome::WritePhase { bytes }) => {
                 record_host_bus_activity();
-                latch_write_phase_to_shared_dc(target.server_mut().map_mut());
+                if bytes > 2 {
+                    latch_write_phase_to_shared_dc(target.server_mut().map_mut());
+                }
             }
             Ok(ServiceOutcome::ReadPhase { .. }) => {
                 record_host_bus_activity();

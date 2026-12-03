@@ -791,9 +791,10 @@ async fn motor_task(
                                 max_cur_a,
                                 max_volt_v,
                             );
-                            calib2d.config.sweep_velocity = 1.5;
+                            calib2d.config.sweep_velocity = 0.8;
                             calib2d.config.stall_confirm_samples = 150;
                             calib2d.config.max_radius = 2.0;
+                            unwrap_2dof.reset();
                             let init_m = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
                             let _ = calib2d.handle_command(CalibCommand::StartAutonomous2D);
                             if calib2d

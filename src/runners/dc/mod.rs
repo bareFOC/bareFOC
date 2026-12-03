@@ -1,5 +1,5 @@
 mod commands;
-#[cfg(bus_i3c)]
+#[cfg(any(bus_i3c, bus_i2c))]
 mod comms;
 mod state;
 
@@ -43,8 +43,6 @@ use rtt_target::{rprintln, DownChannel};
 
 use crate::bsp::{N_MOTORS, N_SENSORS};
 use commands::handle_unified_command;
-    #[cfg(bus_i3c)]
-    use state::DEFAULT_COMM_ADDRESS;
     use state::{
         build_dynamic_transmission, clamp_coupling_mask, derive_uid_node_id,
         read_internal_temperature, read_soft_reset_mailbox, write_soft_reset_mailbox,
@@ -121,7 +119,12 @@ fn load_boot_config(
         );
     }
 
+    // A Tier 1 (BareBoot handoff) address is adopted now and persisted below so
+    // cold boots and brownouts answer at the same NVM static address without
+    // waiting for dynamic address assignment.
+    let mut persist_node_id = false;
     let (active_node_id, id_source) = if mailbox_valid && (0x08..=0x77).contains(&dynamic_node_id) {
+        persist_node_id = boot_table.node_id() != dynamic_node_id;
         boot_table.set_node_id(dynamic_node_id);
         (dynamic_node_id, "SoftResetMailbox (Tier 1)")
     } else if (0x08..=0x77).contains(&boot_table.node_id()) {
@@ -134,12 +137,20 @@ fn load_boot_config(
     rprintln!("Active NodeId = 0x{:02X} (source: {})", active_node_id, id_source);
     ACTIVE_NODE_ID.store(active_node_id, Ordering::Relaxed);
 
-    if (boot_table.hardware_error_status() & error_flags::FLASH_CORRUPT) != 0
-        && sector15_first_word == 0xFFFF_FFFF
-    {
+    let blank_corrupt_nvm = (boot_table.hardware_error_status() & error_flags::FLASH_CORRUPT) != 0
+        && sector15_first_word == 0xFFFF_FFFF;
+    if blank_corrupt_nvm || persist_node_id {
         if storage.save_config_v2(&boot_table, &boot_kin).is_ok() {
-            boot_table.clear_error_flag(error_flags::FLASH_CORRUPT);
-            rprintln!("Blank Sector 15 auto-provisioned (v2); FLASH_CORRUPT cleared.");
+            if blank_corrupt_nvm {
+                boot_table.clear_error_flag(error_flags::FLASH_CORRUPT);
+                rprintln!("Sector 15 init");
+            }
+            if persist_node_id {
+                rprintln!(
+                    "Persisted Tier 1 node id 0x{:02X} into NVM FlashStorage.",
+                    active_node_id
+                );
+            }
         }
     }
 
@@ -395,7 +406,7 @@ fn init_board_and_motors(
         .checked_duration_since(boot_start)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    rprintln!("Boot complete: {} motors initialized ({} ms).", N_MOTORS, elapsed_ms);
+    rprintln!("Boot: {}m {}ms", N_MOTORS, elapsed_ms);
 
     let motors_ref = unsafe {
         let ptr = (*core::ptr::addr_of_mut!(MOTORS_STORE)).as_mut_ptr();
@@ -507,7 +518,6 @@ async fn motor_task(
         loop_count = loop_count.wrapping_add(1);
 
         if !BOOT_GUARD_CLEARED.load(Ordering::Relaxed)
-            && loop_count >= 50
             && (I3C_TARGET_ALIVE.load(Ordering::Relaxed) || !cfg!(bus_i3c))
             && I3C2_BUS_HEALTHY.load(Ordering::Relaxed)
         {
@@ -533,7 +543,7 @@ async fn motor_task(
 
         if assembly.coupling_mask() != coupling_mask {
             assembly.set_coupling_mask(coupling_mask);
-            rprintln!("Assembly coupling mask updated to 0x{:02X}", coupling_mask);
+            rprintln!("Coupling: 0x{:02X}", coupling_mask);
         }
         if kin != last_kin {
             last_kin = kin;
@@ -819,37 +829,33 @@ async fn motor_task(
             table.write_f32(REG_PRESENT_POSITION, shaft_angles[0]);
             table.write_f32(REG_PRESENT_VELOCITY, shaft_vels[0]);
 
-            if !motors.iter().any(|m| m.enabled != 0) && table.check_and_clear_scan_sensors_request() {
+            if !motors.iter().any(|m| m.enabled != 0)
+                && (crate::runners::dc::state::SCAN_SENSORS_REQUESTED
+                    .swap(false, Ordering::Relaxed)
+                    || table.check_and_clear_scan_sensors_request())
+            {
                 let shared_i2c: &'static RefCell<I2c<'static, Blocking, Master>> = unsafe {
                     &*(*core::ptr::addr_of!(SENSOR_I2C_BUS)).as_ptr()
                 };
                 let mut shared_dev = crate::hal::SharedI2cDevice::new(shared_i2c);
-                let mut addrs = [0u8; 8];
-                let mut addr_len = 0usize;
-                for &a in tmag_rs::CANDIDATE_ADDRESSES
-                    .iter()
-                    .chain(&[barefoc_drivers::encoders::i2c::as5600::AS5600_DEFAULT_I2C_ADDR])
-                    .chain(crate::bsp::SENSOR_CANDIDATE_ADDRS.iter())
-                {
-                    if addr_len < addrs.len() && !addrs[..addr_len].contains(&a) {
-                        addrs[addr_len] = a;
-                        addr_len += 1;
-                    }
-                }
+                let addrs: [u8; 112] = core::array::from_fn(|i| 0x08 + i as u8);
                 let mut found = [DiscoveredSensor::empty(); barefoc_core::MAX_DISCOVERED_SENSORS];
                 let count = barefoc_core::scan_i2c_standard(
                     &mut shared_dev,
-                    &addrs[..addr_len],
+                    &addrs,
                     |freq| {
                         let _ = i2c1_bus.set_bus_frequency_hz(freq);
                     },
                     |i2c, addr| {
+                        use embedded_hal::i2c::I2c as _;
                         if tmag_rs::probe_device(i2c, addr).is_ok() {
                             Some(barefoc_core::control_table::SENSOR_TYPE_TMAG5273)
                         } else if barefoc_drivers::encoders::i2c::as5600::probe_device(i2c, addr)
                             .is_ok()
                         {
                             Some(barefoc_core::control_table::SENSOR_TYPE_AS5600)
+                        } else if i2c.read(addr, &mut [0u8; 1]).is_ok() {
+                            Some(0xFF)
                         } else {
                             None
                         }
@@ -862,7 +868,8 @@ async fn motor_task(
                 };
                 let _ = i2c1_bus.set_bus_frequency_hz(restore_hz);
                 table.set_scan_results(&found[..count]);
-                rprintln!("On-demand sensor scan complete: {} sensor(s) found.", count);
+                crate::runners::dc::state::SCAN_RESULTS_DIRTY.store(true, Ordering::Release);
+                rprintln!("Scan: {}", count);
             }
 
             let save_req = SAVE_CONFIG_REQUESTED.swap(false, Ordering::Relaxed);
@@ -883,7 +890,7 @@ async fn motor_task(
                         let _ = st.save_config_v2(&table, &kin_snap);
                     }
                 });
-                rprintln!("Flash v2 configuration saved to Bank 2 sectors.");
+                rprintln!("Saved v2");
             }
 
             if table.read_u8(REG_REBOOT_CMD) == CMD_REBOOT_BOOTLOADER {
@@ -1062,10 +1069,12 @@ pub async fn run(_spawner: Spawner) {
     {
         use embassy_stm32::interrupt::{self, InterruptExt, Priority};
         let _comm = crate::bsp::embassy_bsp::take_comm_peripherals!(p);
-        let target_node_id = if (0x08..=0x77).contains(&active_node_id) {
+        let target_node_id = if mailbox_valid && (0x08..=0x77).contains(&active_node_id) {
             active_node_id
         } else {
-            DEFAULT_COMM_ADDRESS
+            // Cold/brownout boot without a mailbox dynamic address: start with DAVAL=0
+            // so ENTDAA assigns our address cleanly without colliding on the shared bus.
+            0
         };
         barefoc_stm32::set_active_dynamic_node_id(target_node_id);
         barefoc_stm32::set_active_bus_type(1);
@@ -1081,7 +1090,38 @@ pub async fn run(_spawner: Spawner) {
         let i2c_spawner = comms::I2C_TARGET_EXECUTOR.start(interrupt::TIM6);
         i2c_spawner.spawn(comms::i3c_target_task().expect("Failed to create i3c target task token"));
     }
-    #[cfg(not(bus_i3c))]
+    #[cfg(bus_i2c)]
+    {
+        use embassy_stm32::interrupt::{self, InterruptExt, Priority};
+
+        let comm = crate::bsp::embassy_bsp::take_comm_peripherals!(p);
+        let mut host_cfg = I2cConfig::default();
+        host_cfg.frequency = Hertz(crate::bsp::COMM_BITRATE.max(100_000));
+        let host_i2c = I2c::new_blocking(comm.bus, comm.tx_scl, comm.rx_sda, host_cfg);
+
+        // Static I2C mode: bind directly to the active node id. On a cold boot
+        // or brownout there is no mailbox, but `active_node_id` was already
+        // resolved from NVM FlashStorage (Tier 2) / UID fallback (Tier 3), so
+        // the target ACKs at its provisioned address without ENTDAA/DAVAL=0.
+        barefoc_stm32::set_active_dynamic_node_id(active_node_id);
+        // bareboot_protocol::SoftResetMailbox::BUS_TYPE_I2C == 0.
+        barefoc_stm32::set_active_bus_type(0);
+        comms::init_i2c_target(active_node_id, host_i2c, initial_motors);
+        unsafe {
+            interrupt::I2C2_EV.set_priority(Priority::P1);
+            interrupt::I2C2_EV.enable();
+            interrupt::I2C2_ER.set_priority(Priority::P1);
+            interrupt::I2C2_ER.enable();
+        }
+
+        // Interrupt-executor context keeps the 0xF0 strobe deterministic even
+        // when the 1 kHz motor task is busy (handsfree-app-updates section 6).
+        interrupt::TIM6.set_priority(Priority::P2);
+        let target_executor = comms::I2C_TARGET_EXECUTOR.start(interrupt::TIM6);
+        target_executor
+            .spawn(comms::i2c_target_task().expect("Failed to create i2c target task token"));
+    }
+    #[cfg(not(any(bus_i3c, bus_i2c)))]
     let _ = active_node_id;
 
     Timer::after_millis(1).await;

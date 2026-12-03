@@ -439,6 +439,8 @@ async fn motor_task(
     let mut last_bus_voltage: f32 = crate::bsp::DEFAULT_VOLTAGE_LIMIT;
     let mut last_mcu_temp: f32 = 25.0;
     let mut last_currents_a: [f32; N_MOTORS] = [0.0; N_MOTORS];
+    let mut mag_xyz: [[f32; 4]; N_MOTORS] = [[0.0; 4]; N_MOTORS];
+    let mut last_2dof_angles: [f32; 2] = [0.0; 2];
 
     let assembly = unsafe {
         let ptr = (*core::ptr::addr_of_mut!(ASSEMBLY_STORE)).as_mut_ptr();
@@ -708,6 +710,21 @@ async fn motor_task(
             if i < N_SENSORS {
                 assembly.set_sensor_state(i, angle, vel);
             }
+            if coupling_mask != 0 || (loop_count % 10 == 0) {
+                if let Some(s) = motors[i].sensor() {
+                    if let Some(xyz) = s.read_magnetic_xyz() {
+                        mag_xyz[i] = xyz;
+                        if coupling_mask != 0 && i == 0 {
+                            let mag = tmag_rs::MagneticField3D::new(xyz[0], xyz[1], xyz[2]);
+                            if let Some(angles) = mag.plane_angles_guarded(
+                                tmag_rs::MagneticField3D::DEFAULT_MIN_MAGNITUDE_MT,
+                            ) {
+                                last_2dof_angles = angles;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         {
@@ -738,9 +755,9 @@ async fn motor_task(
 
             if cur_ma > 600.0 && motors[i].enabled != 0 {
                 rprintln!(
-                    "EMERGENCY OVERCURRENT TRIP ON MOTOR {}! I={:.1} mA > 600 mA. Coasting.",
+                    "EMERGENCY OVERCURRENT TRIP ON MOTOR {}! I={} mA > 600 mA. Coasting.",
                     i,
-                    cur_ma
+                    cur_ma as i32
                 );
                 motors[i].disable();
                 SHARED_DC.lock(|dc| {
@@ -867,6 +884,25 @@ async fn motor_task(
                 rprintln!("Scan: {}", count);
             }
 
+            if crate::runners::dc::state::SENSOR_PROXY_REQUESTED.swap(false, Ordering::AcqRel) {
+                let any_armed = motors.iter().any(|m| m.enabled != 0);
+                let req = SHARED_DC.lock(|dc| dc.borrow().sensor_proxy);
+                let shared_i2c: &'static RefCell<I2c<'static, Blocking, Master>> = unsafe {
+                    &*(*core::ptr::addr_of!(SENSOR_I2C_BUS)).as_ptr()
+                };
+                let mut shared_dev = crate::hal::SharedI2cDevice::new(shared_i2c);
+                let (status, rx_data) =
+                    barefoc_core::execute_sensor_proxy(&mut shared_dev, &req, any_armed);
+                SHARED_DC.lock(|dc| {
+                    let mut s = dc.borrow_mut();
+                    s.sensor_proxy.cmd = barefoc_core::SENSOR_PROXY_CMD_NONE;
+                    s.sensor_proxy.data = rx_data;
+                    s.sensor_proxy_status = status;
+                });
+                crate::runners::dc::state::SENSOR_PROXY_RESULT_DIRTY
+                    .store(true, Ordering::Release);
+            }
+
             let save_req = SAVE_CONFIG_REQUESTED.swap(false, Ordering::Relaxed);
             if save_req || table.read_u8(REG_SAVE_CONFIG_CMD) == CMD_SAVE_CONFIG {
                 table.write_u8(REG_SAVE_CONFIG_CMD, 0);
@@ -915,7 +951,15 @@ async fn motor_task(
                 dc.motors[i].bus_voltage = bus_voltage;
                 dc.motors[i].temperature_c = mcu_temp;
                 dc.motors[i].hardware_error_status = ct_err | safety_faults[i];
-                dc.joint_angles[i] = assembly.joint_angle(i);
+                dc.motors[i].mag_x = mag_xyz[i][0];
+                dc.motors[i].mag_y = mag_xyz[i][1];
+                dc.motors[i].mag_z = mag_xyz[i][2];
+                dc.motors[i].mag_norm = mag_xyz[i][3];
+                if coupling_mask != 0 && i < 2 {
+                    dc.joint_angles[i] = last_2dof_angles[i];
+                } else {
+                    dc.joint_angles[i] = assembly.joint_angle(i);
+                }
                 dc.joint_velocities[i] = assembly.joint_velocity(i);
             }
         });
@@ -976,14 +1020,14 @@ async fn motor_task(
             let coupling_mask = assembly.coupling_mask();
 
             rprintln!(
-                "[mask=0x{:02X}] Mot {}: tgt={:.2} | ang={:.2} ({:.1} deg) | vel={:.1} | I={:.1} mA | en={}",
+                "[mask=0x{:02X}] Mot {}: tgt={} mrad | ang={} mrad ({} deg) | vel={} mrad/s | I={} mA | en={}",
                 coupling_mask,
                 sel,
-                motor_states[sel].target,
-                shaft_angles[sel],
-                shaft_angles[sel] * 180.0 / core::f32::consts::PI,
-                shaft_vels[sel],
-                measured_currents[sel],
+                (motor_states[sel].target * 1000.0) as i32,
+                (shaft_angles[sel] * 1000.0) as i32,
+                (shaft_angles[sel] * 180.0 / core::f32::consts::PI) as i32,
+                (shaft_vels[sel] * 1000.0) as i32,
+                measured_currents[sel] as i32,
                 if motors[sel].enabled != 0 { 1 } else { 0 }
             );
         }

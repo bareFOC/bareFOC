@@ -31,7 +31,8 @@ use super::state::{
     clamp_coupling_mask, write_soft_reset_mailbox, SharedServoState, SoftResetMailbox,
     ACTIVE_NODE_ID, HOST_BUS_LAST_MS, HOST_BUS_SEEN, I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE,
     REQUEST_CANBOOT, RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED, SCAN_RESULTS_DIRTY,
-    SCAN_SENSORS_REQUESTED, SHARED_CONTROL_TABLE, SHARED_DC,
+    SCAN_SENSORS_REQUESTED, SENSOR_PROXY_REQUESTED, SENSOR_PROXY_RESULT_DIRTY,
+    SHARED_CONTROL_TABLE, SHARED_DC,
 };
 use crate::bsp::N_MOTORS;
 
@@ -96,6 +97,25 @@ fn cmd_scan_sensors_hook<const N: usize, B: RegisterBridge>(
     } else {
         HookResult::Applied
     }
+}
+
+fn sensor_proxy_cmd_hook<const N: usize, B: RegisterBridge>(
+    _ctx: &mut MultiMotorState<N, B>,
+    _offset: u16,
+    bytes: &[u8],
+) -> HookResult {
+    if let Some(&cmd) = bytes.first() {
+        if cmd != barefoc_core::SENSOR_PROXY_CMD_NONE {
+            SHARED_DC.lock(|dc| {
+                let mut s = dc.borrow_mut();
+                s.sensor_proxy.cmd = cmd;
+                s.sensor_proxy_status = barefoc_core::SENSOR_PROXY_STATUS_BUSY;
+            });
+            SENSOR_PROXY_REQUESTED.store(true, Ordering::Release);
+            return HookResult::SelfClear;
+        }
+    }
+    HookResult::Applied
 }
 
 fn sensor_slot_config_hook<const N: usize, B: RegisterBridge>(
@@ -212,18 +232,18 @@ unsafe fn I3C2_ER() {
 }
 
 #[cfg(bus_i3c)]
-pub type TargetType = Stm32I3cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 768, 176>;
+pub type TargetType = Stm32I3cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 896, 192>;
 #[cfg(bus_i3c)]
 pub static mut TARGET_STORE: core::mem::MaybeUninit<TargetType> = core::mem::MaybeUninit::uninit();
 
 #[cfg(bus_i2c)]
-pub type I2cTargetType = Stm32I2cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 768, 176>;
+pub type I2cTargetType = Stm32I2cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 896, 192>;
 #[cfg(bus_i2c)]
 static mut I2C_TARGET_STORE: core::mem::MaybeUninit<I2cTargetType> = core::mem::MaybeUninit::uninit();
 
 /// Register map shared by both target adapters; telemetry sync only needs this.
 type TargetMap =
-    barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 768, 176>;
+    barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192>;
 
 #[cfg(bus_i3c)]
 fn with_i3c2_target<R>(f: impl FnOnce(&mut TargetType) -> R) -> R {
@@ -322,13 +342,22 @@ fn sync_telemetry_into_target(map: &mut TargetMap) {
             let _ = map.set(OFF_S0 + (slot as u16) * 4, rec);
         }
     }
+    if SENSOR_PROXY_RESULT_DIRTY.swap(false, Ordering::AcqRel) {
+        use barefoc_drivers::comms::registers::RegisterId;
+        let (data, status) = SHARED_DC.lock(|s| {
+            let s = s.borrow();
+            (s.sensor_proxy.data, s.sensor_proxy_status)
+        });
+        let _ = map.set(RegisterId::SensorProxyData.aligned_offset(), &data);
+        let _ = map.set(RegisterId::SensorProxyStatus.aligned_offset(), &[status]);
+    }
     refresh_telemetry_multi(map);
 }
 
 #[inline(never)]
 pub fn build_multibus_map(
     initial_motors: &[SharedServoState; N_MOTORS],
-) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 768, 176> {
+) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192> {
     let mut multibus_map = multi_motor_profile(*initial_motors);
 
     use barefoc_drivers::comms::registers::RegisterId;
@@ -384,9 +413,11 @@ pub fn build_multibus_map(
     let _ = register_sensor_map_hook(&mut multibus_map, sensor_map_hook);
 
     const OFF_CMD_SCAN: u16 = barefoc_drivers::comms::registers::RegisterId::CmdScanSensors.aligned_offset();
+    const OFF_PROXY_CMD: u16 = barefoc_drivers::comms::registers::RegisterId::SensorProxyCmd.aligned_offset();
     const OFF_T0: u16 = barefoc_drivers::comms::registers::RegisterId::Sensor0Type.aligned_offset();
     const OFF_A0: u16 = barefoc_drivers::comms::registers::RegisterId::Sensor0BusAddr.aligned_offset();
     let _ = multibus_map.set_write_hook(OFF_CMD_SCAN, cmd_scan_sensors_hook);
+    let _ = multibus_map.set_write_hook(OFF_PROXY_CMD, sensor_proxy_cmd_hook);
     SHARED_CONTROL_TABLE.lock(|ct| {
         let table = ct.borrow();
         for i in 0..4usize {

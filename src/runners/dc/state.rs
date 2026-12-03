@@ -29,6 +29,8 @@ pub static TMAG_DETECTED: AtomicBool = AtomicBool::new(false);
 pub static SAVE_CONFIG_REQUESTED: AtomicBool = AtomicBool::new(false);
 pub static SCAN_SENSORS_REQUESTED: AtomicBool = AtomicBool::new(false);
 pub static SCAN_RESULTS_DIRTY: AtomicBool = AtomicBool::new(false);
+pub static SENSOR_PROXY_REQUESTED: AtomicBool = AtomicBool::new(false);
+pub static SENSOR_PROXY_RESULT_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static I3C_TARGET_ALIVE: AtomicBool = AtomicBool::new(false);
 pub static I3C2_BUS_HEALTHY: AtomicBool = AtomicBool::new(true);
 pub static HOST_BUS_SEEN: AtomicBool = AtomicBool::new(false);
@@ -254,6 +256,10 @@ pub struct SharedServoState {
     pub sensor_gain: u8,
     pub sensor_offset_1: i8,
     pub sensor_offset_2: i8,
+    pub mag_x: f32,
+    pub mag_y: f32,
+    pub mag_z: f32,
+    pub mag_norm: f32,
 }
 
 impl SharedServoState {
@@ -291,6 +297,10 @@ impl SharedServoState {
             sensor_gain: 0,
             sensor_offset_1: 0,
             sensor_offset_2: 0,
+            mag_x: 0.0,
+            mag_y: 0.0,
+            mag_z: 0.0,
+            mag_norm: 0.0,
         }
     }
 }
@@ -379,7 +389,18 @@ impl RegisterBridge for SharedServoState {
             | RegisterId::BoundaryMargin
             | RegisterId::BoundaryRayIndex
             | RegisterId::BoundaryRayRadius
-            | RegisterId::Calib2DRayProgress => SHARED_DC.lock(|dc| {
+            | RegisterId::Calib2DRayProgress
+            | RegisterId::SensorProxyBus
+            | RegisterId::SensorProxyTarget
+            | RegisterId::SensorProxyTxLen
+            | RegisterId::SensorProxyRxLen
+            | RegisterId::SensorProxyData
+            | RegisterId::SensorProxyCmd
+            | RegisterId::SensorProxyStatus
+            | RegisterId::SensorMagX
+            | RegisterId::SensorMagY
+            | RegisterId::SensorMagZ
+            | RegisterId::SensorMagNorm => SHARED_DC.lock(|dc| {
                 let s = dc.borrow();
                 match id {
                     RegisterId::TransmissionType => Ok(RegisterValue::U8(s.kin.transmission_type)),
@@ -468,6 +489,31 @@ impl RegisterBridge for SharedServoState {
                         Ok(RegisterValue::Float(s.kin.lut_table[idx]))
                     }
                     RegisterId::LutStatus => Ok(RegisterValue::U8(0)),
+                    RegisterId::SensorProxyBus => Ok(RegisterValue::U8(s.sensor_proxy.bus)),
+                    RegisterId::SensorProxyTarget => Ok(RegisterValue::U8(s.sensor_proxy.target)),
+                    RegisterId::SensorProxyTxLen => Ok(RegisterValue::U8(s.sensor_proxy.tx_len)),
+                    RegisterId::SensorProxyRxLen => Ok(RegisterValue::U8(s.sensor_proxy.rx_len)),
+                    RegisterId::SensorProxyData => {
+                        Ok(RegisterValue::Bytes16(s.sensor_proxy.data))
+                    }
+                    RegisterId::SensorProxyCmd => Ok(RegisterValue::U8(s.sensor_proxy.cmd)),
+                    RegisterId::SensorProxyStatus => Ok(RegisterValue::U8(s.sensor_proxy_status)),
+                    RegisterId::SensorMagX => {
+                        let sel = (s.selected_motor as usize).min(N_MOTORS.saturating_sub(1));
+                        Ok(RegisterValue::Float(s.motors[sel].mag_x))
+                    }
+                    RegisterId::SensorMagY => {
+                        let sel = (s.selected_motor as usize).min(N_MOTORS.saturating_sub(1));
+                        Ok(RegisterValue::Float(s.motors[sel].mag_y))
+                    }
+                    RegisterId::SensorMagZ => {
+                        let sel = (s.selected_motor as usize).min(N_MOTORS.saturating_sub(1));
+                        Ok(RegisterValue::Float(s.motors[sel].mag_z))
+                    }
+                    RegisterId::SensorMagNorm => {
+                        let sel = (s.selected_motor as usize).min(N_MOTORS.saturating_sub(1));
+                        Ok(RegisterValue::Float(s.motors[sel].mag_norm))
+                    }
                     _ => Err(RegisterError::InvalidPayload),
                 }
             }),
@@ -702,6 +748,24 @@ impl RegisterBridge for SharedServoState {
                                 s.kin.lut_points = (idx as u16) + 1;
                             }
                         }
+                        (RegisterId::SensorProxyBus, RegisterValue::U8(v)) => {
+                            s.sensor_proxy.bus = v;
+                        }
+                        (RegisterId::SensorProxyTarget, RegisterValue::U8(v)) => {
+                            s.sensor_proxy.target = v;
+                        }
+                        (RegisterId::SensorProxyTxLen, RegisterValue::U8(v)) => {
+                            s.sensor_proxy.tx_len = v.min(barefoc_core::SENSOR_PROXY_MAX_LEN as u8);
+                        }
+                        (RegisterId::SensorProxyRxLen, RegisterValue::U8(v)) => {
+                            s.sensor_proxy.rx_len = v.min(barefoc_core::SENSOR_PROXY_MAX_LEN as u8);
+                        }
+                        (RegisterId::SensorProxyData, RegisterValue::Bytes16(data)) => {
+                            s.sensor_proxy.data = data;
+                        }
+                        (RegisterId::SensorProxyCmd, RegisterValue::U8(v)) => {
+                            s.sensor_proxy.cmd = v;
+                        }
                         _ => {}
                     }
                 });
@@ -728,6 +792,8 @@ pub struct DcRunnerState<const N: usize, const S: usize> {
     pub joint_angles: [f32; N],
     pub joint_velocities: [f32; N],
     pub selected_motor: u8,
+    pub sensor_proxy: barefoc_core::SensorProxyRequest,
+    pub sensor_proxy_status: u8,
 }
 
 impl<const N: usize, const S: usize> DcRunnerState<N, S> {
@@ -757,6 +823,15 @@ impl<const N: usize, const S: usize> DcRunnerState<N, S> {
             joint_angles: [0.0; N],
             joint_velocities: [0.0; N],
             selected_motor: 0,
+            sensor_proxy: barefoc_core::SensorProxyRequest {
+                bus: 0,
+                target: 0,
+                tx_len: 0,
+                rx_len: 0,
+                cmd: 0,
+                data: [0; barefoc_core::SENSOR_PROXY_MAX_LEN],
+            },
+            sensor_proxy_status: barefoc_core::SENSOR_PROXY_STATUS_OK,
         }
     }
 }

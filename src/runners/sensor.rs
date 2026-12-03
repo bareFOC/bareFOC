@@ -161,6 +161,16 @@ impl<I2C: embedded_hal::i2c::I2c, SPI, C: Clock> UniversalSensor<I2C, SPI, C> {
         };
         Self::As5600(dev)
     }
+
+    /// Read live 3D magnetic flux `(x, y, z, ||B||)` in mT if this slot holds a TMAG5273.
+    pub fn read_magnetic_xyz(&self) -> Option<[f32; 4]> {
+        match self {
+            Self::Tmag(s) => s
+                .read_magnetic_cached()
+                .map(|mag| [mag.x, mag.y, mag.z, mag.magnitude()]),
+            _ => None,
+        }
+    }
 }
 
 impl<I2C, SPI: embedded_hal::spi::SpiDevice, C: Clock> UniversalSensor<I2C, SPI, C> {

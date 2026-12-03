@@ -30,7 +30,7 @@ pub fn handle_unified_command(
                     dc.motors[mot_idx].target = val;
                     dc.motors[mot_idx].enabled = true;
                 });
-                rprintln!("-> Motor {} target set to {:.3}", mot_idx, val);
+                rprintln!("-> Motor {} target set to {} mrad", mot_idx, (val * 1000.0) as i32);
             } else {
                 commander.run(trimmed);
             }
@@ -70,7 +70,7 @@ pub fn handle_unified_command(
                             SHARED_DC.lock(|dc| {
                                 dc.borrow_mut().joint_targets[j] = rad;
                             });
-                            rprintln!("-> Joint {} target set to {:.3} rad", j, rad);
+                            rprintln!("-> Joint {} target set to {} mrad", j, (rad * 1000.0) as i32);
                         }
                     }
                 }
@@ -88,7 +88,7 @@ pub fn handle_unified_command(
                         dc.motors[sel].target = val;
                         dc.motors[sel].enabled = true;
                     });
-                    rprintln!("-> Target set to {:.3} on selected motor", val);
+                    rprintln!("-> Target set to {} mrad on selected motor", (val * 1000.0) as i32);
                 }
             }
         }
@@ -119,13 +119,13 @@ pub fn handle_unified_command(
             for i in 0..N_MOTORS {
                 let m = &dc.motors[i];
                 rprintln!(
-                    "  Motor {}: en={}, tgt={:.3}, ang={:.3} rad, vel={:.1} rad/s, I={:.1} mA",
+                    "  Motor {}: en={}, tgt={} mrad, ang={} mrad, vel={} mrad/s, I={} mA",
                     i,
                     m.enabled,
-                    m.target,
-                    m.current_angle,
-                    m.current_velocity,
-                    m.current_ma
+                    (m.target * 1000.0) as i32,
+                    (m.current_angle * 1000.0) as i32,
+                    (m.current_velocity * 1000.0) as i32,
+                    m.current_ma as i32
                 );
             }
         }

@@ -124,6 +124,8 @@ fn configure_calib_motor(
     if has_cs {
         mot.torque_controller = TorqueControlType::dc_current;
         mot.current_limit = probe_lim;
+        mot.PID_current_q.set_p(12.0);
+        mot.PID_current_q.set_i(150.0);
         mot.PID_current_q.reset();
         mot.PID_current_q.set_limit(max_volt_v);
     } else {

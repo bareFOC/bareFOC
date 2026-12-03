@@ -22,7 +22,7 @@ use barefoc_core::current_sense::current_mirror::CurrentMirrorSense;
 use barefoc_core::control_table::COUPLING_PAIRS;
 #[cfg(kinematics_2dof)]
 use barefoc_core::kinematics::calibration::{
-    Autonomous2DCalibrator, Calib2DConfig, Calib2DResult, CalibCommand,
+    Autonomous2DCalibrator, Calib2DConfig, Calib2DResult, CalibCommand, Unwrap2D,
 };
 use barefoc_core::kinematics::calibration::{AutonomousCalibrator, CalibrationConfig};
 #[cfg(kinematics_2dof)]
@@ -93,44 +93,6 @@ fn resolve_2dof_pair(coupling_mask: u8, preferred_motor: Option<usize>) -> Optio
 }
 
 #[cfg(kinematics_2dof)]
-struct JointSensorDCMotor<'a> {
-    motor: &'a mut DCMotorType,
-    virtual_angle: f32,
-    kp: f32,
-    voltage_limit: f32,
-}
-
-#[cfg(kinematics_2dof)]
-impl MotorControl<EmbassyClock> for JointSensorDCMotor<'_> {
-    fn shaft_angle(&self) -> f32 {
-        self.virtual_angle
-    }
-
-    fn shaft_velocity(&mut self) -> f32 {
-        0.0
-    }
-
-    fn move_motor(&mut self, target: f32, _clock: &EmbassyClock) {
-        let err = target - self.virtual_angle;
-        let ff = if err.abs() > 0.02 {
-            2.5 * err.signum()
-        } else {
-            0.0
-        };
-        let u = (self.kp * err + ff).clamp(-self.voltage_limit, self.voltage_limit);
-        self.motor.move_motor(u);
-    }
-
-    fn loop_foc(&mut self, clock: &EmbassyClock) {
-        self.motor.loop_foc(clock);
-    }
-
-    fn velocity_limit(&self) -> f32 {
-        self.motor.velocity_limit
-    }
-}
-
-#[cfg(kinematics_2dof)]
 fn split_pair_mut<T>(slice: &mut [T], ia: usize, ib: usize) -> (&mut T, &mut T) {
     if ia < ib {
         let (left, right) = slice.split_at_mut(ib);
@@ -167,6 +129,13 @@ fn apply_calib2d_result(
         s.kin.m_zero = res.m_zero;
         s.kin.corner_phi = res.corner_phi;
         s.kin.corner_stop = res.corner_stop;
+        if let Some(m) = res.diff_matrix {
+            s.kin.diff_matrix = [m[0][0], m[0][1], m[1][0], m[1][1]];
+        }
+        s.joint_targets[0] = res.boundary.center[0];
+        if s.joint_targets.len() > 1 {
+            s.joint_targets[1] = res.boundary.center[1];
+        }
         s.calib_2d_progress = MAX_FLASH_LUT_POINTS as u8;
         for m in s.motors.iter_mut() {
             m.calib_cmd = 0;
@@ -567,6 +536,10 @@ async fn motor_task(
     let mut last_currents_a: [f32; N_MOTORS] = [0.0; N_MOTORS];
     let mut mag_xyz: [[f32; 4]; N_MOTORS] = [[0.0; 4]; N_MOTORS];
     let mut last_2dof_angles: [f32; 2] = [0.0; 2];
+    let mut last_2dof_vel: [f32; 2] = [0.0; 2];
+    let mut last_2dof_ts_us: Option<u32> = None;
+    #[cfg(kinematics_2dof)]
+    let mut unwrap_2dof = Unwrap2D::new();
 
     let assembly = unsafe {
         let ptr = (*core::ptr::addr_of_mut!(ASSEMBLY_STORE)).as_mut_ptr();
@@ -635,13 +608,7 @@ async fn motor_task(
     };
     let mut last_table_coupling = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().coupling_mask());
 
-    rprintln!(
-        "{} DC motor task started at 1 kHz ({} motors, {} sensors, {} joints).",
-        crate::bsp::BOARD_NAME,
-        N_MOTORS,
-        N_SENSORS,
-        crate::bsp::N_JOINTS
-    );
+    rprintln!("{} 1kHz", crate::bsp::BOARD_NAME);
 
     loop {
         ticker.next().await;
@@ -674,11 +641,12 @@ async fn motor_task(
             (s.coupling_mask, s.sensor_map, s.kin, s.joint_targets, s.motors)
         });
 
-        if assembly.coupling_mask() != coupling_mask {
+        let coupling_changed = assembly.coupling_mask() != coupling_mask;
+        if coupling_changed {
             assembly.set_coupling_mask(coupling_mask);
             rprintln!("Coupling: 0x{:02X}", coupling_mask);
         }
-        if kin != last_kin {
+        if kin != last_kin || coupling_changed {
             last_kin = kin;
             _dyn_tx = build_dynamic_transmission(&kin);
             #[cfg(kinematics_2dof)]
@@ -692,19 +660,29 @@ async fn motor_task(
                 } else {
                     BoundaryLut2D::disabled()
                 };
+                assembly.set_2dof_diff_matrix([
+                    [kin.diff_matrix[0], kin.diff_matrix[1]],
+                    [kin.diff_matrix[2], kin.diff_matrix[3]],
+                ]);
             }
             assembly.outer_downsample = (kin.outer_downsample as u32).max(1);
-            if let Some(j0) = assembly.joints.get_mut(0) {
-                j0.gear_ratio = kin.gear_ratio;
-                j0.backlash = kin.backlash_delta;
-                j0.pid_p = kin.outer_pid_alpha[0];
-                j0.pid_i = kin.outer_pid_alpha[1];
-                j0.pid_d = kin.outer_pid_alpha[2];
+            #[cfg(kinematics_2dof)]
+            let (ja_idx, jb_idx) = resolve_2dof_pair(coupling_mask, None).unwrap_or((0, 1));
+            #[cfg(not(kinematics_2dof))]
+            let (ja_idx, jb_idx) = (0usize, 1usize);
+            if let Some(ja) = assembly.joints.get_mut(ja_idx) {
+                ja.gear_ratio = kin.gear_ratio;
+                ja.backlash = kin.backlash_delta;
+                ja.pid_p = kin.outer_pid_alpha[0];
+                ja.pid_i = kin.outer_pid_alpha[1];
+                ja.pid_d = kin.outer_pid_alpha[2];
             }
-            if let Some(j1) = assembly.joints.get_mut(1) {
-                j1.pid_p = kin.outer_pid_beta[0];
-                j1.pid_i = kin.outer_pid_beta[1];
-                j1.pid_d = kin.outer_pid_beta[2];
+            if let Some(jb) = assembly.joints.get_mut(jb_idx) {
+                jb.gear_ratio = kin.gear_ratio;
+                jb.backlash = kin.backlash_delta;
+                jb.pid_p = kin.outer_pid_beta[0];
+                jb.pid_i = kin.outer_pid_beta[1];
+                jb.pid_d = kin.outer_pid_beta[2];
             }
         }
 
@@ -748,7 +726,10 @@ async fn motor_task(
             for i in 0..N_MOTORS {
                 let cmd = motor_states[i].calib_cmd;
                 match cmd {
-                    9 if !calib2d.is_star_scan_active() && !calib2d.is_freedrive_active() => {
+                    9 if !calib2d.is_star_scan_active()
+                        && !calib2d.is_perimeter_sweep_active()
+                        && !calib2d.is_freedrive_active() =>
+                    {
                         if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, Some(i)) {
                             let use_joint_sensor = sensor_map[ia] == sensor_map[ib];
                             let probe_lim = motor_states[ia]
@@ -756,17 +737,13 @@ async fn motor_task(
                                 .min(motor_states[ib].voltage_limit)
                                 .max(0.5);
                             calib2d.config.probe_limit = probe_lim;
-                            calib2d.config.stall_confirm_samples = 350;
-                            calib2d.config.max_radius = 1.5;
-                            let init_m = if use_joint_sensor {
-                                diff_tx.inverse(&last_2dof_angles)
-                            } else {
-                                [motors[ia].shaft_angle(), motors[ib].shaft_angle()]
-                            };
-                            let ctrl_mode = if use_joint_sensor { 2 } else { 0 };
+                            calib2d.config.sweep_velocity = 1.5;
+                            calib2d.config.stall_confirm_samples = 150;
+                            calib2d.config.max_radius = 2.0;
+                            let init_m = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
                             let _ = calib2d.handle_command(CalibCommand::StartAutonomous2D);
                             if calib2d
-                                .start_star_scan(init_m, &diff_tx, CLOCK.now_us())
+                                .start_perimeter_sweep(init_m, CLOCK.now_us())
                                 .is_ok()
                             {
                                 calib2d_pair = Some((ia, ib));
@@ -776,23 +753,19 @@ async fn motor_task(
                                     s.calib_2d_progress = 0;
                                     s.motors[ia].enabled = true;
                                     s.motors[ib].enabled = true;
-                                    s.motors[ia].controller_mode = ctrl_mode;
-                                    s.motors[ib].controller_mode = ctrl_mode;
-                                    if use_joint_sensor {
-                                        s.motors[ia].target = 0.0;
-                                        s.motors[ib].target = 0.0;
-                                    }
+                                    s.motors[ia].controller_mode = 2;
+                                    s.motors[ib].controller_mode = 2;
+                                    s.motors[ia].target = 0.0;
+                                    s.motors[ib].target = 0.0;
                                 });
                                 RW_SYNC_NEEDED.store(true, Ordering::Release);
                                 motor_states[ia].enabled = true;
                                 motor_states[ib].enabled = true;
-                                motor_states[ia].controller_mode = ctrl_mode;
-                                motor_states[ib].controller_mode = ctrl_mode;
-                                if use_joint_sensor {
-                                    motor_states[ia].target = 0.0;
-                                    motor_states[ib].target = 0.0;
-                                }
-                                rprintln!("2D star-scan started on ({}, {})", ia, ib);
+                                motor_states[ia].controller_mode = 2;
+                                motor_states[ib].controller_mode = 2;
+                                motor_states[ia].target = 0.0;
+                                motor_states[ib].target = 0.0;
+                                rprintln!("2D perimeter-sweep started on ({}, {})", ia, ib);
                             } else {
                                 clear_all_calib_cmds();
                                 motor_states[i].calib_cmd = 0;
@@ -802,7 +775,10 @@ async fn motor_task(
                             motor_states[i].calib_cmd = 0;
                         }
                     }
-                    10 if !calib2d.is_star_scan_active() && !calib2d.is_freedrive_active() => {
+                    10 if !calib2d.is_star_scan_active()
+                        && !calib2d.is_perimeter_sweep_active()
+                        && !calib2d.is_freedrive_active() =>
+                    {
                         if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, Some(i)) {
                             let init_m = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
                             let j0 = diff_tx.forward(&init_m);
@@ -825,7 +801,10 @@ async fn motor_task(
                             motor_states[i].calib_cmd = 0;
                         }
                     }
-                    2 | 8 if calib2d.is_star_scan_active() || calib2d.is_freedrive_active() => {
+                    2 | 8 if calib2d.is_star_scan_active()
+                        || calib2d.is_perimeter_sweep_active()
+                        || calib2d.is_freedrive_active() =>
+                    {
                         let _ = calib2d.handle_command(if cmd == 2 {
                             CalibCommand::Abort
                         } else {
@@ -868,23 +847,25 @@ async fn motor_task(
         for i in 0..N_MOTORS {
             let s = &motor_states[i];
 
-            if s.calib_cmd == 1 {
-                SHARED_DC.lock(|dc| dc.borrow_mut().motors[i].calib_cmd = 0);
-                let mut wrapped_mot = AssemblyDCMotor(&mut motors[i]);
-                if let Ok((min_p, max_p)) = calibrators[i].discover_limits(&mut wrapped_mot, &CLOCK)
-                {
-                    SHARED_DC.lock(|dc| {
-                        let mut dc = dc.borrow_mut();
-                        dc.motors[i].min_position_limit = min_p;
-                        dc.motors[i].max_position_limit = max_p;
-                    });
-                    SHARED_CONTROL_TABLE.lock(|ct| {
-                        let mut table = ct.borrow_mut();
-                        table.write_f32(REG_MIN_POSITION_LIMIT, min_p);
-                        table.write_f32(REG_MAX_POSITION_LIMIT, max_p);
-                    });
-                    SAVE_CONFIG_REQUESTED.store(true, Ordering::Relaxed);
-                }
+            if s.calib_cmd == 1 && !calibrators[i].is_discovering_limits() {
+                calibrators[i].start_discover_limits(CLOCK.now_us());
+                SHARED_DC.lock(|dc| {
+                    let mut dc = dc.borrow_mut();
+                    dc.motors[i].calib_cmd = 0;
+                    dc.motors[i].enabled = true;
+                    dc.motors[i].controller_mode = 3;
+                });
+                RW_SYNC_NEEDED.store(true, Ordering::Release);
+            } else if (s.calib_cmd == 2 || s.calib_cmd == 8)
+                && calibrators[i].is_discovering_limits()
+            {
+                calibrators[i].abort();
+                SHARED_DC.lock(|dc| {
+                    let mut dc = dc.borrow_mut();
+                    dc.motors[i].calib_cmd = 0;
+                    dc.motors[i].enabled = false;
+                });
+                RW_SYNC_NEEDED.store(true, Ordering::Release);
             }
 
             let mot = &mut motors[i];
@@ -898,7 +879,8 @@ async fn motor_task(
                 mot.enable();
             } else if !s.enabled && mot.enabled != 0 {
                 #[cfg(kinematics_2dof)]
-                let calib_owns = calib2d.is_star_scan_active()
+                let calib_owns = (calib2d.is_star_scan_active()
+                    || calib2d.is_perimeter_sweep_active())
                     && calib2d_pair
                         .map(|(ia, ib)| i == ia || i == ib)
                         .unwrap_or(false);
@@ -931,9 +913,13 @@ async fn motor_task(
                 cfg.voltage_limit = s.voltage_limit;
                 cfg.i_peak_max = s.current_limit;
                 cfg.i_cont = s.current_limit * 0.6;
-                cfg.stall_timeout_ms = s.stall_timeout_ms;
+                cfg.stall_timeout_ms = if calibrators[i].is_discovering_limits() {
+                    0
+                } else {
+                    s.stall_timeout_ms
+                };
                 #[cfg(kinematics_2dof)]
-                if calib2d.is_star_scan_active()
+                if (calib2d.is_star_scan_active() || calib2d.is_perimeter_sweep_active())
                     && calib2d_pair
                         .map(|(ia, ib)| i == ia || i == ib)
                         .unwrap_or(false)
@@ -976,7 +962,7 @@ async fn motor_task(
 
             mot.voltage_limit = safety_out.effective_voltage_limit;
             #[cfg(kinematics_2dof)]
-            if calib2d.is_star_scan_active() {
+            if calib2d.is_star_scan_active() || calib2d.is_perimeter_sweep_active() {
                 if let Some((ia, ib)) = calib2d_pair {
                     if i == ia || i == ib {
                         mot.voltage_limit = mot.voltage_limit.min(calib2d.config.probe_limit);
@@ -1025,7 +1011,22 @@ async fn motor_task(
                             if let Some(angles) = mag.plane_angles_guarded(
                                 tmag_rs::MagneticField3D::DEFAULT_MIN_MAGNITUDE_MT,
                             ) {
-                                last_2dof_angles = angles;
+                                #[cfg(kinematics_2dof)]
+                                let unwrapped = unwrap_2dof.update(angles);
+                                #[cfg(not(kinematics_2dof))]
+                                let unwrapped = angles;
+                                let now_us = CLOCK.now_us();
+                                if let Some(prev_us) = last_2dof_ts_us {
+                                    let dt = now_us.wrapping_sub(prev_us) as f32 * 1e-6;
+                                    if dt > 1e-4 && dt < 0.5 {
+                                        last_2dof_vel = [
+                                            (unwrapped[0] - last_2dof_angles[0]) / dt,
+                                            (unwrapped[1] - last_2dof_angles[1]) / dt,
+                                        ];
+                                    }
+                                }
+                                last_2dof_ts_us = Some(now_us);
+                                last_2dof_angles = unwrapped;
                             }
                         }
                     }
@@ -1034,43 +1035,46 @@ async fn motor_task(
         }
 
         #[cfg(kinematics_2dof)]
-        if boundary_lut.enabled
-            && coupling_mask != 0
+        if coupling_mask != 0
             && !calib2d.is_star_scan_active()
+            && !calib2d.is_perimeter_sweep_active()
             && !calib2d.is_freedrive_active()
         {
             if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, None) {
-                let clamped = boundary_lut.clamp([joint_targets[ia], joint_targets[ib]]);
+                let raw_target = [
+                    joint_targets[0],
+                    joint_targets.get(1).copied().unwrap_or(0.0),
+                ];
+                let clamped = if boundary_lut.enabled {
+                    boundary_lut.clamp(raw_target)
+                } else {
+                    raw_target
+                };
                 assembly.set_joint_target(ia, clamped[0]);
                 assembly.set_joint_target(ib, clamped[1]);
+                assembly.set_2dof_joint_angles(ia, ib, last_2dof_angles, last_2dof_vel);
             }
         }
 
         #[cfg(kinematics_2dof)]
-        if calib2d.is_star_scan_active() {
+        if calib2d.is_perimeter_sweep_active() {
             if let Some((ia, ib)) = calib2d_pair {
+                let cur_j = if calib2d_use_joint_sensor {
+                    last_2dof_angles
+                } else {
+                    diff_tx.forward(&[motors[ia].shaft_angle(), motors[ib].shaft_angle()])
+                };
                 let step_res = {
                     let (m1, m2) = split_pair_mut(motors, ia, ib);
-                    if calib2d_use_joint_sensor {
-                        let m_virt = diff_tx.inverse(&last_2dof_angles);
-                        let mut w1 = JointSensorDCMotor {
-                            motor: m1,
-                            virtual_angle: m_virt[0],
-                            kp: 30.0,
-                            voltage_limit: calib2d.config.probe_limit,
-                        };
-                        let mut w2 = JointSensorDCMotor {
-                            motor: m2,
-                            virtual_angle: m_virt[1],
-                            kp: 30.0,
-                            voltage_limit: calib2d.config.probe_limit,
-                        };
-                        calib2d.step_star_scan(&mut w1, &mut w2, &diff_tx, &CLOCK, true)
-                    } else {
-                        let mut w1 = AssemblyDCMotor(m1);
-                        let mut w2 = AssemblyDCMotor(m2);
-                        calib2d.step_star_scan(&mut w1, &mut w2, &diff_tx, &CLOCK, false)
-                    }
+                    let mut w1 = AssemblyDCMotor(m1);
+                    let mut w2 = AssemblyDCMotor(m2);
+                    calib2d.step_perimeter_sweep(
+                        &mut w1,
+                        &mut w2,
+                        cur_j,
+                        &CLOCK,
+                        calib2d_use_joint_sensor,
+                    )
                 };
                 match step_res {
                     Ok(None) => {
@@ -1090,7 +1094,7 @@ async fn motor_task(
                         apply_calib2d_result(&res, &mut boundary_lut);
                         calib2d_pair = None;
                         calib2d_use_joint_sensor = false;
-                        rprintln!("2D star-scan done");
+                        rprintln!("2D perimeter-sweep done");
                     }
                     Err(_) => {
                         motors[ia].disable();
@@ -1103,7 +1107,7 @@ async fn motor_task(
                         clear_all_calib_cmds();
                         calib2d_pair = None;
                         calib2d_use_joint_sensor = false;
-                        rprintln!("2D star-scan error");
+                        rprintln!("2D perimeter-sweep error");
                     }
                 }
                 for k in 0..N_MOTORS {
@@ -1134,9 +1138,43 @@ async fn motor_task(
             }
         } else {
             let mut wrapped: [AssemblyDCMotor<'_>; N_MOTORS] = motors.each_mut().map(AssemblyDCMotor);
-            if assembly.coupling_mask() == 0 {
+            let mut any_1dof_calib = false;
+            for i in 0..N_MOTORS {
+                if calibrators[i].is_discovering_limits() {
+                    any_1dof_calib = true;
+                    match calibrators[i].step_discover_limits(&mut wrapped[i], &CLOCK) {
+                        Ok(None) => {}
+                        Ok(Some((min_p, max_p))) => {
+                            wrapped[i].0.disable();
+                            SHARED_DC.lock(|dc| {
+                                let mut dc = dc.borrow_mut();
+                                dc.motors[i].enabled = false;
+                                dc.motors[i].min_position_limit = min_p;
+                                dc.motors[i].max_position_limit = max_p;
+                            });
+                            SHARED_CONTROL_TABLE.lock(|ct| {
+                                let mut table = ct.borrow_mut();
+                                table.write_f32(REG_MIN_POSITION_LIMIT, min_p);
+                                table.write_f32(REG_MAX_POSITION_LIMIT, max_p);
+                            });
+                            RW_SYNC_NEEDED.store(true, Ordering::Release);
+                            SAVE_CONFIG_REQUESTED.store(true, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            wrapped[i].0.disable();
+                            SHARED_DC.lock(|dc| {
+                                dc.borrow_mut().motors[i].enabled = false;
+                            });
+                            RW_SYNC_NEEDED.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            if assembly.coupling_mask() == 0 || any_1dof_calib {
                 for i in 0..N_MOTORS {
-                    wrapped[i].move_motor(clamped_targets[i], &CLOCK);
+                    if !calibrators[i].is_discovering_limits() {
+                        wrapped[i].move_motor(clamped_targets[i], &CLOCK);
+                    }
                 }
             } else {
                 assembly.step_motors(&mut wrapped, &CLOCK);
@@ -1171,11 +1209,7 @@ async fn motor_task(
             let stat = motors[i].motor_status as u8;
 
             if cur_ma > 600.0 && motors[i].enabled != 0 {
-                rprintln!(
-                    "EMERGENCY OVERCURRENT TRIP ON MOTOR {}! I={} mA > 600 mA. Coasting.",
-                    i,
-                    cur_ma as i32
-                );
+                rprintln!("OC trip m{}: {}mA", i, cur_ma as i32);
                 motors[i].disable();
                 SHARED_DC.lock(|dc| {
                     dc.borrow_mut().motors[i].enabled = false;
@@ -1374,10 +1408,11 @@ async fn motor_task(
                 dc.motors[i].mag_norm = mag_xyz[i][3];
                 if coupling_mask != 0 && i < 2 {
                     dc.joint_angles[i] = last_2dof_angles[i];
+                    dc.joint_velocities[i] = last_2dof_vel[i];
                 } else {
                     dc.joint_angles[i] = assembly.joint_angle(i);
+                    dc.joint_velocities[i] = assembly.joint_velocity(i);
                 }
-                dc.joint_velocities[i] = assembly.joint_velocity(i);
             }
         });
 
@@ -1434,18 +1469,12 @@ async fn motor_task(
             }
 
             let sel = SHARED_DC.lock(|s| s.borrow().selected_motor as usize).min(N_MOTORS - 1);
-            let coupling_mask = assembly.coupling_mask();
-
             rprintln!(
-                "[mask=0x{:02X}] Mot {}: tgt={} mrad | ang={} mrad ({} deg) | vel={} mrad/s | I={} mA | en={}",
-                coupling_mask,
+                "M{} en={} ang={}mrad I={}mA",
                 sel,
-                (motor_states[sel].target * 1000.0) as i32,
+                motors[sel].enabled,
                 (shaft_angles[sel] * 1000.0) as i32,
-                (shaft_angles[sel] * 180.0 / core::f32::consts::PI) as i32,
-                (shaft_vels[sel] * 1000.0) as i32,
                 measured_currents[sel] as i32,
-                if motors[sel].enabled != 0 { 1 } else { 0 }
             );
         }
     }
@@ -1472,13 +1501,7 @@ pub async fn run(_spawner: Spawner) {
     rtt_target::set_print_channel(channels.up.0);
     let rtt_down = channels.down.0;
 
-    rprintln!(
-        "{} DC Runner ({} motors, {} sensors, {} joints)",
-        crate::bsp::BOARD_NAME,
-        N_MOTORS,
-        N_SENSORS,
-        crate::bsp::N_JOINTS
-    );
+    rprintln!("{} DC {}m", crate::bsp::BOARD_NAME, N_MOTORS);
 
     let mut config = embassy_stm32::Config::default();
     config.rcc.hsi = Some(embassy_stm32::rcc::HSIPrescaler::Div1);

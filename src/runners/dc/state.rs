@@ -50,21 +50,9 @@ pub const DEFAULT_COMM_ADDRESS: u8 = match crate::bsp::COMM_ADDRESS {
 };
 pub static ACTIVE_NODE_ID: AtomicU8 = AtomicU8::new(DEFAULT_COMM_ADDRESS);
 
-/// Clamps a runtime coupling mask to the valid 2-DOF pairs for `N_MOTORS`.
+/// Clamps a runtime coupling mask to non-overlapping 2-DOF pairs for `N_MOTORS`.
 pub(crate) const fn clamp_coupling_mask(mask: u8) -> u8 {
-    let mut mask = mask & 0x07;
-    if N_MOTORS < 2 {
-        return 0;
-    }
-    if N_MOTORS < 3 {
-        mask &= 0x01;
-    } else if N_MOTORS < 4 {
-        mask &= 0x05;
-    }
-    if mask & 0x03 != 0 {
-        mask &= !0x04;
-    }
-    mask
+    barefoc_core::control_table::clamp_coupling_mask_for_motors(mask, N_MOTORS)
 }
 
 /// Parses a decimal or `0x`-prefixed coupling mask argument from ASCII commands.

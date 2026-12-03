@@ -85,7 +85,7 @@ BAREFOC_BOARD=examples/microspora/barefoc.cfg \
 
 After flashing, you do not need to recompile firmware to change:
 - **Bus identity**: `NodeId` and joint names
-- **Joint coupling**: `CouplingMask` (`0xE3`, u8 R/W, default `0x00`) — bit `0x01` couples motors `(0, 1)`, `0x02` couples motors `(2, 3)`, `0x04` couples motors `(1, 2)` as `2dof` joints; uncoupled motors run as `1dof`. Write it over MultiBus `0xE3`, Commander `KX <mask>`, Fibre `servo.assembly.config.coupling_mask`, or `set_coupling_mask(u8)` in `barefoc-master`. `0xE2` is reserved.
+- **Joint coupling**: `CouplingMask` (`0xE3`, u8 R/W, default `0x00`) — `0x01` couples `(0, 1)`, `0x02` couples `(2, 3)`, `0x04` couples `(1, 2)`, `0x08` couples `(0, 2)`, `0x10` couples `(0, 3)`, `0x20` couples `(1, 3)` as `2dof` joints; uncoupled motors run as `1dof`. Write it over MultiBus `0xE3`, Commander `KX <mask>`, Fibre `servo.assembly.config.coupling_mask`, or `set_coupling_mask(u8)` in `barefoc-master`. `0xE2` is reserved.
 - **Transmissions**: `linear_gear` (gear ratio, backlash, compliance), `differential` (2x2 `diff_matrix`), `four_bar` / `eccentric_cam` (`linkage_lengths`), or `lut`
 - **External sensors**: runtime selection from compiled-in `supported` sensors and `sensor_map`
 - **Tuning & limits**: PID gains, LPF time constants, voltage/current/velocity limits

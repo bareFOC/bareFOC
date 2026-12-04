@@ -972,6 +972,8 @@ pub async fn run(_spawner: Spawner) {
     let mut sensorless_cfg = SensorlessConfig::default();
     let mut sensorless_ctrl = SensorlessController::new(sensorless_cfg);
     let mut sensorless_target_elec_vel: f32 = 0.0;
+    let mut last_bemf_ph_v: f32 = 0.0;
+    let mut last_bemf_com_v: f32 = 0.0;
 
     // ---- Controller state --------------------------------------------------
     let mut armed = false;
@@ -1193,7 +1195,7 @@ pub async fn run(_spawner: Spawner) {
         let dt_i = dt.min(0.002);
         tick = tick.wrapping_add(1);
 
-        // ---- Encoder sampling (every tick) --------------------------------
+        // ---- Encoder sampling (every outer tick = 1 kHz in sensorless, 2 kHz otherwise) ---
         let mot_raw = mot_enc.read_angle_radians();
         let mot_pos = mot_unwrap.next(mot_raw);
         let d_mot = if tick > 1 { mot_pos - prev_mot_pos } else { 0.0 };
@@ -1823,32 +1825,47 @@ pub async fn run(_spawner: Spawner) {
                     let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
                     if let Some(pos) = end_idx {
                         if let Some(vel_mech) = parse_deg_slice(&input_buf[1..1 + pos]) {
-                            if !bemf_adc_initialized {
-                                bemf_adc.init();
-                                bemf_adc_initialized = true;
+                            if armed && mode == 8 {
+                                sensorless_target_elec_vel = vel_mech * POLE_PAIRS;
+                                creply!(
+                                    "[CMD] sensorless BEMF target={}mrad/s (live)",
+                                    (vel_mech * 1000.0) as i32
+                                );
+                            } else {
+                                if !bemf_adc_initialized {
+                                    bemf_adc.init();
+                                    bemf_adc_initialized = true;
+                                }
+                                sensorless_cfg.voltage_limit = voltage_limit;
+                                sensorless_cfg.align_voltage = (voltage_limit * 0.49).min(2.45);
+                                sensorless_cfg.align_time_us = 300_000;
+                                sensorless_cfg.start_voltage_vf = (voltage_limit * 0.49).min(2.45);
+                                sensorless_cfg.start_current_if = 4.45;
+                                sensorless_cfg.min_elec_velocity_rad_s = 5.0;
+                                sensorless_cfg.ramp_accel_elec_rad_s2 = 120.0;
+                                sensorless_cfg.changeover_elec_velocity_rad_s = 500.0;
+                                sensorless_cfg.reentry_elec_velocity_rad_s = 300.0;
+                                sensorless_cfg.auto_recover_on_desync = true;
+                                sensorless_cfg.bemf.bemf_timeout_us = 15_000;
+                                sensorless_cfg.bemf.max_blind_retries = 12;
+                                sensorless_cfg.bemf.hysteresis_v = 0.05;
+                                sensorless_cfg.bemf.filter_samples = 3;
+                                sensorless_cfg.bemf.blanking_fraction = 0.25;
+                                sensorless_ctrl = SensorlessController::new(sensorless_cfg);
+                                sensorless_ctrl.set_closed_loop_voltage((voltage_limit * 0.6).min(3.0));
+                                sensorless_target_elec_vel = vel_mech * POLE_PAIRS;
+                                mode = 8;
+                                armed = true;
+                                fault = 0;
+                                driver.enable();
+                                RUN_STATE.store(1, Ordering::Relaxed);
+                                FAULT_CODE.store(0, Ordering::Relaxed);
+                                table_set!(0x02, &[8u8]);
+                                creply!(
+                                    "[CMD] sensorless BEMF target={}mrad/s",
+                                    (vel_mech * 1000.0) as i32
+                                );
                             }
-                            sensorless_cfg.voltage_limit = voltage_limit;
-                            sensorless_cfg.align_voltage = (voltage_limit * 0.6).min(2.5);
-                            sensorless_cfg.align_time_us = 300_000;
-                            sensorless_cfg.start_voltage_vf = (voltage_limit * 0.7).min(2.5);
-                            sensorless_cfg.min_elec_velocity_rad_s = 5.0;
-                            sensorless_cfg.ramp_accel_elec_rad_s2 = 120.0;
-                            sensorless_cfg.changeover_elec_velocity_rad_s = 200.0;
-                            sensorless_cfg.bemf.bemf_timeout_us = 25_000;
-                            sensorless_cfg.bemf.max_blind_retries = 12;
-                            sensorless_ctrl = SensorlessController::new(sensorless_cfg);
-                            sensorless_target_elec_vel = vel_mech * POLE_PAIRS;
-                            mode = 8;
-                            armed = true;
-                            fault = 0;
-                            driver.enable();
-                            RUN_STATE.store(1, Ordering::Relaxed);
-                            FAULT_CODE.store(0, Ordering::Relaxed);
-                            table_set!(0x02, &[8u8]);
-                            creply!(
-                                "[CMD] sensorless BEMF target={}mrad/s",
-                                (vel_mech * 1000.0) as i32
-                            );
                         } else {
                             creply!("[CMD] usage: B<rad/s>  e.g. B40");
                         }
@@ -2498,29 +2515,28 @@ pub async fn run(_spawner: Spawner) {
         } else if armed && mode == 2 {
             // sweep mode already applied; no velocity loop
         } else if armed && mode == 8 {
-            // AM32-rate 20 kHz (50 us) sensorless sub-loop: poll ADC1 BEMF and step
-            // SensorlessController 20x per 1 ms main tick so 6-step zero-crossing and
-            // 30° commutation scheduling have 50 us resolution (matching AM32).
+            // Continuous 20 kHz (50 us) sensorless sub-loop: 20 x 50 us = 1 ms per
+            // outer tick, then yield_now() with zero 500 us blind gap.
             for sub in 0..20u32 {
-                bemf_adc.set_floating_phase(sensorless_ctrl.bemf().floating_phase());
-                let (phase_v, common_v) = match bemf_adc.poll_sample() {
-                    Some(s) => (s.phase_v, s.common_v),
-                    None => (0.0, 0.0),
-                };
                 let t_us = Instant::now().as_micros();
-                let out = sensorless_ctrl.step(
+                bemf_adc.set_floating_phase(sensorless_ctrl.bemf().floating_phase());
+                let sample = bemf_adc.poll_sample().map(|s| {
+                    last_bemf_ph_v = s.phase_v;
+                    last_bemf_com_v = s.common_v;
+                    (s.phase_v, s.common_v)
+                });
+                let out = sensorless_ctrl.step_with_sample(
                     t_us,
                     sensorless_target_elec_vel,
                     None,
-                    phase_v,
-                    common_v,
+                    sample,
                 );
                 apply_sensorless_output(&mut driver, &out);
                 applied_voltage = out.uq.abs();
                 store_f32(&APPLIED_VOLTAGE_BITS, applied_voltage);
                 store_f32(&MOT_VEL_TARGET_BITS, sensorless_target_elec_vel / POLE_PAIRS);
-                if sub == 19 && tick % 50 == 0 || matches!(out.state, SensorlessState::Fault(_)) {
-                    let mt_elec_deg = normalize_angle((mot_pos - zero_angle) * POLE_PAIRS * sensor_dir)
+                if (sub == 19 && tick % 50 == 0) || matches!(out.state, SensorlessState::Fault(_)) {
+                    let mt_elec_deg = normalize_angle((prev_mot_pos - zero_angle) * POLE_PAIRS * sensor_dir)
                         .to_degrees();
                     let est_elec_deg = normalize_angle(out.electrical_angle).to_degrees();
                     let state_tag = match out.state {
@@ -2532,15 +2548,16 @@ pub async fn run(_spawner: Spawner) {
                         SensorlessState::Fault(_) => "FAULT",
                     };
                     rprintln!(
-                        "[BEMF] st={} zc={} sec={} | est_el={}deg mt_el={}deg | mt_vel={}mrad/s | ph={}mV com={}mV | uq={}mV",
+                        "[BEMF] st={} zc={} sec={} | est_el={} mt_el={} | est_rpm={} mt_rpm={} | ph={}mV com={}mV | uq={}mV",
                         state_tag,
                         sensorless_ctrl.bemf().zc_count(),
                         out.sector,
                         est_elec_deg as i32,
                         mt_elec_deg as i32,
-                        (mot_vel * 1000.0) as i32,
-                        (phase_v * 1000.0) as i32,
-                        (common_v * 1000.0) as i32,
+                        ((out.estimated_elec_velocity_rad_s / POLE_PAIRS) * (30.0 / PI)) as i32,
+                        (mot_vel * (30.0 / PI)) as i32,
+                        (last_bemf_ph_v * 1000.0) as i32,
+                        (last_bemf_com_v * 1000.0) as i32,
                         (out.uq * 1000.0) as i32,
                     );
                 }
@@ -2548,11 +2565,9 @@ pub async fn run(_spawner: Spawner) {
                     fault = 5;
                     break;
                 }
-                if sub < 19 {
-                    let wait_until = t_us.saturating_add(50);
-                    while Instant::now().as_micros() < wait_until {
-                        core::hint::spin_loop();
-                    }
+                let wait_until = t_us.saturating_add(50);
+                while Instant::now().as_micros() < wait_until {
+                    core::hint::spin_loop();
                 }
             }
         } else if !armed && applied_voltage != 0.0 {
@@ -2679,6 +2694,10 @@ pub async fn run(_spawner: Spawner) {
         }
 
         LOOP_COUNT.fetch_add(1, Ordering::Relaxed);
-        Timer::after_micros(500).await;
+        if armed && mode == 8 {
+            embassy_futures::yield_now().await;
+        } else {
+            Timer::after_micros(500).await;
+        }
     }
 }

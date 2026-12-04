@@ -1001,6 +1001,8 @@ pub async fn run(_spawner: Spawner) {
         barefoc_core::motor::OrtegaConfig::default(),
     );
     let mut ortega_target_elec_vel: f32 = 0.0;
+    let mut ortega_ol_ea: f32 = 0.0;
+    let mut ortega_ol_vel: f32 = 0.0;
 
     // ---- Controller state --------------------------------------------------
     let mut armed = false;
@@ -1841,6 +1843,8 @@ pub async fn run(_spawner: Spawner) {
                             low_side_adc.init();
                             ortega_obs.reset(0.0, 0.0);
                             ortega_target_elec_vel = vel_mech * POLE_PAIRS;
+                            ortega_ol_ea = 0.0;
+                            ortega_ol_vel = 0.0;
                             mode = 9;
                             armed = true;
                             fault = 0;
@@ -2743,8 +2747,8 @@ pub async fn run(_spawner: Spawner) {
                 }
             }
         } else if armed && mode == 9 {
-            // Option B1 Active-Flux Ortega benchmark (MT6701 active for ground-truth comparison).
-            use barefoc_core::motor::RotorEstimator as _;
+            // Option B1 Active-Flux Ortega benchmark (MT6701 is NEVER used for commutation;
+            // it is sampled passively for angle verification/debugging only).
             let (i_ab, v_bus) = match low_side_adc.poll_sample() {
                 Some(s) => (
                     s.i_ab,
@@ -2756,13 +2760,19 @@ pub async fn run(_spawner: Spawner) {
                 ),
                 None => ((0.0, 0.0), SUPPLY_VOLTAGE),
             };
-            let est = ortega_obs.update((0.0, 0.0), i_ab, v_bus, dt);
+            applied_voltage = voltage_limit.min(2.0);
+            let accel = 200.0 * dt;
+            let dv = (ortega_target_elec_vel - ortega_ol_vel).clamp(-accel, accel);
+            ortega_ol_vel += dv;
+            ortega_ol_ea = normalize_angle(ortega_ol_ea + ortega_ol_vel * dt);
+            let (sa, ca) = sincos(ortega_ol_ea);
+            let u_ab = (-sa * applied_voltage, ca * applied_voltage);
+            let est = ortega_obs.update(u_ab, i_ab, v_bus, dt);
             let ea = if est.lock_confidence > 0.5 {
                 est.electrical_angle
             } else {
-                normalize_angle((prev_mot_pos - zero_angle) * sensor_dir * POLE_PAIRS)
+                ortega_ol_ea
             };
-            applied_voltage = voltage_limit.min(2.0);
             apply_vector(&mut driver, ea, applied_voltage);
             store_f32(&APPLIED_VOLTAGE_BITS, applied_voltage);
             store_f32(&MOT_VEL_TARGET_BITS, ortega_target_elec_vel / POLE_PAIRS);

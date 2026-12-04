@@ -138,11 +138,9 @@ use self::table::{MultiMotorState, build_multi_motor_table, read_f32, write_f32}
 const SYS_CLK_HZ: u32 = 64_000_000;
 
 const POLE_PAIRS: f32 = crate::bsp::POLE_PAIRS as f32;
-const SUPPLY_VOLTAGE: f32 = 12.0;
+const SUPPLY_VOLTAGE: f32 = 5.0;
 const VOLTAGE_LIMIT: f32 = 1.5;
-/// Physical supply rail. The only upper bound on the voltage command is what
-/// the hardware can actually deliver; there is no documented stationary
-/// voltage/current envelope.
+/// Physical supply rail (5 V PSU).
 const VOLTAGE_RAIL: f32 = 5.0;
 
 /// Position loop: motor rad/s per rad of motor-position error.
@@ -970,6 +968,20 @@ pub async fn run(_spawner: Spawner) {
     let mut bemf_adc = Stm32H5BemfAdc::new(BemfAdcChannels::MINIATA, 3.3, 11.0);
     let mut bemf_adc_initialized = false;
     let mut sensorless_cfg = SensorlessConfig::default();
+    sensorless_cfg.align_voltage = 2.4;
+    sensorless_cfg.align_time_us = 300_000;
+    sensorless_cfg.start_voltage_vf = 2.4;
+    sensorless_cfg.start_current_if = 4.35;
+    sensorless_cfg.min_elec_velocity_rad_s = 5.0;
+    sensorless_cfg.ramp_accel_elec_rad_s2 = 120.0;
+    sensorless_cfg.changeover_elec_velocity_rad_s = 500.0;
+    sensorless_cfg.reentry_elec_velocity_rad_s = 300.0;
+    sensorless_cfg.auto_recover_on_desync = true;
+    sensorless_cfg.bemf.bemf_timeout_us = 15_000;
+    sensorless_cfg.bemf.max_blind_retries = 12;
+    sensorless_cfg.bemf.hysteresis_v = 0.05;
+    sensorless_cfg.bemf.filter_samples = 3;
+    sensorless_cfg.bemf.blanking_fraction = 0.25;
     let mut sensorless_ctrl = SensorlessController::new(sensorless_cfg);
     let mut sensorless_target_elec_vel: f32 = 0.0;
     let mut last_bemf_ph_v: f32 = 0.0;
@@ -978,6 +990,8 @@ pub async fn run(_spawner: Spawner) {
     // ---- Controller state --------------------------------------------------
     let mut armed = false;
     let mut fault = 0u32;
+    let mut supply_voltage = SUPPLY_VOLTAGE;
+    let mut voltage_rail = VOLTAGE_RAIL;
     let mut voltage_limit = VOLTAGE_LIMIT;
     let mut zero_angle = 0.0f32;
     let mut sensor_dir = 0.0f32; // 0.0 = not calibrated
@@ -1771,7 +1785,7 @@ pub async fn run(_spawner: Spawner) {
                     let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
                     if let Some(pos) = end_idx {
                         if let Some(volts) = parse_deg_slice(&input_buf[1..1 + pos]) {
-                            let volts = volts.clamp(0.0, VOLTAGE_RAIL);
+                            let volts = volts.clamp(0.0, voltage_rail);
                             voltage_limit = volts;
                             driver.params_mut().voltage_limit = volts;
                             limit_voltage = volts;
@@ -1779,7 +1793,7 @@ pub async fn run(_spawner: Spawner) {
                             store_f32(&VOLTAGE_LIMIT_BITS, volts);
                             creply!("[CMD] voltage limit={}mV", (volts * 1000.0) as i32);
                         } else {
-                            creply!("[CMD] usage: V<volts>  e.g. V1.5 or V2.5");
+                            creply!("[CMD] usage: V<volts>  e.g. V1.5 or V5.0");
                         }
                         let consume = (1 + pos + 1).min(input_len);
                         input_buf.copy_within(consume..input_len, 0);
@@ -1794,16 +1808,146 @@ pub async fn run(_spawner: Spawner) {
                 b'v' => {
                     input_buf.copy_within(1..input_len, 0);
                     input_len -= 1;
-                    voltage_limit = if voltage_limit >= VOLTAGE_RAIL {
+                    voltage_limit = if voltage_limit >= voltage_rail {
                         0.5
                     } else {
-                        (voltage_limit + 0.5).min(VOLTAGE_RAIL)
+                        (voltage_limit + 0.5).min(voltage_rail)
                     };
                     driver.params_mut().voltage_limit = voltage_limit;
                     limit_voltage = voltage_limit;
                     table_set!(0x48, &voltage_limit.to_le_bytes());
                     store_f32(&VOLTAGE_LIMIT_BITS, voltage_limit);
                     creply!("[CMD] voltage limit={}mV", (voltage_limit * 1000.0) as i32);
+                }
+                b'U' if !armed => {
+                    let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
+                    if let Some(pos) = end_idx {
+                        if let Some(volts) = parse_deg_slice(&input_buf[1..1 + pos]) {
+                            let volts = volts.clamp(1.0, 30.0);
+                            supply_voltage = volts;
+                            voltage_rail = volts;
+                            driver.params_mut().voltage_power_supply = volts;
+                            if voltage_limit > volts {
+                                voltage_limit = volts;
+                                driver.params_mut().voltage_limit = volts;
+                                limit_voltage = volts;
+                            }
+                            creply!("[CMD] supply_voltage={}mV", (volts * 1000.0) as i32);
+                        } else {
+                            creply!("[CMD] usage: U<volts>  e.g. U5.0 or U12.0");
+                        }
+                        let consume = (1 + pos + 1).min(input_len);
+                        input_buf.copy_within(consume..input_len, 0);
+                        input_len -= consume;
+                    } else if input_len >= 16 {
+                        input_buf.copy_within(1..input_len, 0);
+                        input_len -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                b'Q' => {
+                    let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
+                    if let Some(pos) = end_idx {
+                        if let Some(volts) = parse_deg_slice(&input_buf[1..1 + pos]) {
+                            let volts = volts.clamp(0.0, voltage_rail);
+                            sensorless_cfg.start_voltage_vf = volts;
+                            sensorless_cfg.align_voltage = volts;
+                            sensorless_ctrl.set_closed_loop_voltage(volts);
+                            creply!("[CMD] sensorless uq={}mV", (volts * 1000.0) as i32);
+                        } else {
+                            creply!("[CMD] usage: Q<volts>  e.g. Q2.4");
+                        }
+                        let consume = (1 + pos + 1).min(input_len);
+                        input_buf.copy_within(consume..input_len, 0);
+                        input_len -= consume;
+                    } else if input_len >= 16 {
+                        input_buf.copy_within(1..input_len, 0);
+                        input_len -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                b'I' => {
+                    let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
+                    if let Some(pos) = end_idx {
+                        if let Some(amps) = parse_deg_slice(&input_buf[1..1 + pos]) {
+                            let amps = amps.clamp(0.0, 20.0);
+                            sensorless_cfg.start_current_if = amps;
+                            creply!("[CMD] sensorless I/f={}mA", (amps * 1000.0) as i32);
+                        } else {
+                            creply!("[CMD] usage: I<amps>  e.g. I4.5");
+                        }
+                        let consume = (1 + pos + 1).min(input_len);
+                        input_buf.copy_within(consume..input_len, 0);
+                        input_len -= consume;
+                    } else if input_len >= 16 {
+                        input_buf.copy_within(1..input_len, 0);
+                        input_len -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                b'G' => {
+                    let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
+                    if let Some(pos) = end_idx {
+                        if let Some(rad_s) = parse_deg_slice(&input_buf[1..1 + pos]) {
+                            let rad_s = rad_s.clamp(50.0, 3000.0);
+                            sensorless_cfg.changeover_elec_velocity_rad_s = rad_s;
+                            sensorless_cfg.reentry_elec_velocity_rad_s = rad_s * 0.6;
+                            creply!("[CMD] changeover={}rad/s reentry={}rad/s", rad_s as i32, (rad_s * 0.6) as i32);
+                        } else {
+                            creply!("[CMD] usage: G<elec_rad/s>  e.g. G500");
+                        }
+                        let consume = (1 + pos + 1).min(input_len);
+                        input_buf.copy_within(consume..input_len, 0);
+                        input_len -= consume;
+                    } else if input_len >= 16 {
+                        input_buf.copy_within(1..input_len, 0);
+                        input_len -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                b'C' => {
+                    let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
+                    if let Some(pos) = end_idx {
+                        if let Some(accel) = parse_deg_slice(&input_buf[1..1 + pos]) {
+                            let accel = accel.clamp(5.0, 5000.0);
+                            sensorless_cfg.ramp_accel_elec_rad_s2 = accel;
+                            creply!("[CMD] ramp_accel={}rad/s2", accel as i32);
+                        } else {
+                            creply!("[CMD] usage: C<elec_rad/s2>  e.g. C120");
+                        }
+                        let consume = (1 + pos + 1).min(input_len);
+                        input_buf.copy_within(consume..input_len, 0);
+                        input_len -= consume;
+                    } else if input_len >= 16 {
+                        input_buf.copy_within(1..input_len, 0);
+                        input_len -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                b'H' => {
+                    let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
+                    if let Some(pos) = end_idx {
+                        if let Some(hyst) = parse_deg_slice(&input_buf[1..1 + pos]) {
+                            let hyst = hyst.clamp(0.0, 2.0);
+                            sensorless_cfg.bemf.hysteresis_v = hyst;
+                            creply!("[CMD] bemf_hyst={}mV", (hyst * 1000.0) as i32);
+                        } else {
+                            creply!("[CMD] usage: H<volts>  e.g. H0.05");
+                        }
+                        let consume = (1 + pos + 1).min(input_len);
+                        input_buf.copy_within(consume..input_len, 0);
+                        input_len -= consume;
+                    } else if input_len >= 16 {
+                        input_buf.copy_within(1..input_len, 0);
+                        input_len -= 1;
+                    } else {
+                        break;
+                    }
                 }
                 b'M' if !armed => {
                     input_buf.copy_within(1..input_len, 0);
@@ -1837,22 +1981,8 @@ pub async fn run(_spawner: Spawner) {
                                     bemf_adc_initialized = true;
                                 }
                                 sensorless_cfg.voltage_limit = voltage_limit;
-                                sensorless_cfg.align_voltage = (voltage_limit * 0.49).min(2.45);
-                                sensorless_cfg.align_time_us = 300_000;
-                                sensorless_cfg.start_voltage_vf = (voltage_limit * 0.49).min(2.45);
-                                sensorless_cfg.start_current_if = 4.45;
-                                sensorless_cfg.min_elec_velocity_rad_s = 5.0;
-                                sensorless_cfg.ramp_accel_elec_rad_s2 = 120.0;
-                                sensorless_cfg.changeover_elec_velocity_rad_s = 500.0;
-                                sensorless_cfg.reentry_elec_velocity_rad_s = 300.0;
-                                sensorless_cfg.auto_recover_on_desync = true;
-                                sensorless_cfg.bemf.bemf_timeout_us = 15_000;
-                                sensorless_cfg.bemf.max_blind_retries = 12;
-                                sensorless_cfg.bemf.hysteresis_v = 0.05;
-                                sensorless_cfg.bemf.filter_samples = 3;
-                                sensorless_cfg.bemf.blanking_fraction = 0.25;
                                 sensorless_ctrl = SensorlessController::new(sensorless_cfg);
-                                sensorless_ctrl.set_closed_loop_voltage((voltage_limit * 0.6).min(3.0));
+                                sensorless_ctrl.set_closed_loop_voltage(sensorless_cfg.start_voltage_vf.min(voltage_limit));
                                 sensorless_target_elec_vel = vel_mech * POLE_PAIRS;
                                 mode = 8;
                                 armed = true;
@@ -1905,7 +2035,7 @@ pub async fn run(_spawner: Spawner) {
                 b'?' => {
                     input_buf.copy_within(1..input_len, 0);
                     input_len -= 1;
-                    creply!("cmds: c=calibrate p<deg>=cl-servo P<deg>=motor-pos J<deg>=joint-pos O<deg>=open-loop S=sweep s=stop v=cycle V<v>=set-v L<rps>=vel-limit W<w>=ol-speed A<a>=ol-accel K<ki>=vel-ki R<r>=vel-slew F<deg>=comm-offset Z=drv-reset D=demo k<kp> d<kd> b<v>=vel-tune f=save-cal ?=help");
+                    creply!("cmds: c=cal p/P/J/O<deg> S=sweep s=stop v/V<v>=limit U<v>=psu M=if/vf B<rps>=bemf Q<v>=uq I<a>=if G<rad/s>=changeover C<rad/s2>=accel H<v>=hyst Z=drv-reset f=save ?=help");
                     #[cfg(feature = "uart")]
                     uart.blocking_write(b"cmds: c=calibrate p<deg>=cl-servo P<deg>=motor-pos J<deg>=joint-pos O<deg>=open-loop S=sweep s=stop v=cycle V<v>=set-v L<rps>=vel-limit W<w>=ol-speed A<a>=ol-accel K<ki>=vel-ki R<r>=vel-slew F<deg>=comm-offset Z=drv-reset D=demo k<kp> d<kd> b<v>=vel-tune f=save-cal ?=help\r\n").ok();
                 }
@@ -2689,7 +2819,7 @@ pub async fn run(_spawner: Spawner) {
             write_f32(&mut map, 0x28, torque_iq);
             write_f32(&mut map, 0x2C, mot_pos);
             write_f32(&mut map, 0x30, mot_vel);
-            write_f32(&mut map, 0x34, SUPPLY_VOLTAGE);
+            write_f32(&mut map, 0x34, supply_voltage);
             write_f32(&mut map, 0x38, 0.0);
         }
 

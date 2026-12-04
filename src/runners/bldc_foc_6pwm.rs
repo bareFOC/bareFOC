@@ -5,8 +5,11 @@ use barefoc_core::math::PhaseCurrent;
 use barefoc_core::motor::base::FOCMotor;
 use barefoc_core::motor::bldc::BLDCMotor;
 use barefoc_core::motor::enums::{FOCModulationType, MotionControlType, TorqueControlType};
+use barefoc_core::motor::{
+    ActiveFluxOrtegaObserver, HfiConfig, HybridHfiObserver, OrtegaConfig,
+};
 use barefoc_stm32::stm32g4::FocConfig;
-use barefoc_stm32::DwtClock;
+use barefoc_stm32::{DwtClock, LowSideFocConfig, SampleProfile, Stm32G4Cordic, Stm32LowSideFocAdc};
 use drv83xx_rs::{Drv8316CsaGain, Drv8316Driver6PWM, Drv8316PwmMode, Drv8316S, Drv8316SlewRate};
 use embassy_executor::Spawner;
 use embassy_stm32::adc::{Adc, Config as AdcConfig};
@@ -139,6 +142,19 @@ pub async fn run(_spawner: Spawner) {
     let init_ok = motor.init();
     let foc_ok = motor.init_foc(&clock);
     rprintln!("Motor init={} init_foc={}", init_ok, foc_ok);
+
+    // Option B1/B2 sensorless observers + V0-synced ADC pipeline (ready for sensorless_ortega / sensorless_hfi)
+    let _low_side_adc = Stm32LowSideFocAdc::new(
+        LowSideFocConfig {
+            vref_v: VREF,
+            vbus_scale: crate::bsp::VBUS_DIVIDER_SCALE,
+            ..Default::default()
+        },
+        SampleProfile::LowSideFoc,
+    );
+    let _ortega_obs = ActiveFluxOrtegaObserver::new(OrtegaConfig::default());
+    let _hfi_obs = HybridHfiObserver::new(HfiConfig::default());
+    let _cordic_ready = Stm32G4Cordic::new(p.CORDIC);
 
     let target_velocity: f32 = 10.0; // rad/s
     let mut tick: u32 = 0;

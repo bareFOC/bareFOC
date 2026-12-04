@@ -224,7 +224,9 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock>
             | SensorType::Virtual
             | SensorType::Qei
             | SensorType::Hall
-            | SensorType::SensorlessBemf => {
+            | SensorType::SensorlessBemf
+            | SensorType::SensorlessOrtega
+            | SensorType::SensorlessHfi => {
                 Self::fallback()
             }
             SensorType::Tmag5273 => match i2c {

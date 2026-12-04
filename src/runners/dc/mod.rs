@@ -365,7 +365,7 @@ fn init_board_and_motors(
 ) {
 
     let (mut drivers, adc_pins) =
-        crate::bsp::embassy_bsp::build_dc_drivers!(gd, crate::bsp::PWM_FREQUENCY_HZ);
+        crate::bsp::embassy_bsp::build_dc_drivers!(gd, crate::bsp::DRIVER_SLOT_METAS[0].pwm_frequency_hz);
     for drv in drivers.iter_mut() {
         drv.set_pwm(0.0);
     }
@@ -381,7 +381,7 @@ fn init_board_and_motors(
         SampleTime::Cycles65,
     );
 
-    let ripropi_ohms = crate::bsp::CURRENT_SENSE_RIPROPI_OHMS.unwrap_or(1000.0);
+    let ripropi_ohms = crate::bsp::DRIVER_SLOT_METAS[0].ripropi_ohms.unwrap_or(1000.0);
     let mut adc_pin_opts = adc_pins.map(|opt| opt);
     let mut current_senses: [Option<DcCurrentSense>; N_MOTORS] = core::array::from_fn(|i| {
         let cs = if let Some(pin) = adc_pin_opts[i].take() {
@@ -540,7 +540,7 @@ async fn motor_task(
     TMAG_DETECTED.store(has_sensor, Ordering::Relaxed);
     let mut ticker = Ticker::every(Duration::from_millis(1));
     let mut loop_count: u32 = 0;
-    let mut active_pwm_freq_hz: u32 = crate::bsp::PWM_FREQUENCY_HZ;
+    let mut active_pwm_freq_hz: u32 = crate::bsp::DRIVER_SLOT_METAS[0].pwm_frequency_hz;
 
     let mut supervisors: [SafetySupervisor; N_MOTORS] = SHARED_CONTROL_TABLE.lock(|ct| {
         let mut cfg = SafetyConfig::from_control_table(&ct.borrow());

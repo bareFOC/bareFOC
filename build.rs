@@ -29,6 +29,13 @@ fn emit_check_cfg() {
         "topology_half_bridge",
         "topology_stepper",
         "multi_driver",
+        "has_dc",
+        "has_bldc_3pwm",
+        "has_bldc_6pwm",
+        "has_stepper",
+        "has_foc",
+        "has_i2c_sensors",
+        "has_spi_sensors",
         "sensor_tmag5273",
         "sensor_mt6701",
         "kinematics_2dof",
@@ -124,9 +131,15 @@ fn main() {
     if board.motor_driver.len() > 1 {
         println!("cargo:rustc-cfg=multi_driver");
     }
+    // Additive per-topology capability flags (task 2.3): unlike the mutually exclusive
+    // topology_* flags below, these may be combined on hybrid multi-topology boards.
+    let mut has_dc = false;
+    let mut has_bldc_3pwm = false;
+    let mut has_bldc_6pwm = false;
+    let mut has_stepper = false;
     let mut has_h_bridge = false;
     let mut has_half_bridge = false;
-    let mut has_stepper = false;
+    let mut has_stepper_topo = false;
     let mut emitted_cfgs: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
     for gd in board.motor_driver.values() {
         let drv_type = gd.driver_type.to_ascii_lowercase();
@@ -147,10 +160,25 @@ fn main() {
                 println!("cargo:rustc-cfg={flag}");
             }
         }
+        let is_6pwm_half_bridge = gd.topology.eq_ignore_ascii_case("half_bridge")
+            && !gd.high_pwm_pin.is_empty();
         match gd.topology.to_ascii_lowercase().as_str() {
-            "h_bridge" => has_h_bridge = true,
-            "half_bridge" => has_half_bridge = true,
-            "stepper" => has_stepper = true,
+            "h_bridge" => {
+                has_h_bridge = true;
+                has_dc = true;
+            }
+            "half_bridge" => {
+                has_half_bridge = true;
+                if is_6pwm_half_bridge {
+                    has_bldc_6pwm = true;
+                } else {
+                    has_bldc_3pwm = true;
+                }
+            }
+            "stepper" => {
+                has_stepper_topo = true;
+                has_stepper = true;
+            }
             _ => {}
         }
     }
@@ -160,8 +188,55 @@ fn main() {
     if has_half_bridge {
         println!("cargo:rustc-cfg=topology_half_bridge");
     }
-    if has_stepper {
+    if has_stepper_topo {
         println!("cargo:rustc-cfg=topology_stepper");
+    }
+    if has_dc {
+        println!("cargo:rustc-cfg=has_dc");
+    }
+    if has_bldc_3pwm {
+        println!("cargo:rustc-cfg=has_bldc_3pwm");
+    }
+    if has_bldc_6pwm {
+        println!("cargo:rustc-cfg=has_bldc_6pwm");
+    }
+    if has_stepper {
+        println!("cargo:rustc-cfg=has_stepper");
+    }
+    if has_bldc_3pwm || has_bldc_6pwm || has_stepper {
+        println!("cargo:rustc-cfg=has_foc");
+    }
+
+    // Emit per-bus sensor capability cfgs across all [sensor.*] buses (task 2.3).
+    let mut has_i2c_sensors = false;
+    let mut has_spi_sensors = false;
+    for s in board.sensor.values() {
+        let Some(bus) = s.bus.as_deref() else { continue };
+        let proto = board
+            .communication
+            .get(bus)
+            .map(|p| p.protocol.to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                let upper = bus.to_ascii_uppercase();
+                if upper.starts_with("I2C") || upper.starts_with("I3C") {
+                    "i2c".to_string()
+                } else if upper.starts_with("SPI") {
+                    "spi".to_string()
+                } else {
+                    String::new()
+                }
+            });
+        match proto.as_str() {
+            "i2c" | "i3c" => has_i2c_sensors = true,
+            "spi" => has_spi_sensors = true,
+            _ => {}
+        }
+    }
+    if has_i2c_sensors {
+        println!("cargo:rustc-cfg=has_i2c_sensors");
+    }
+    if has_spi_sensors {
+        println!("cargo:rustc-cfg=has_spi_sensors");
     }
 
     // Emit sensor capability cfg

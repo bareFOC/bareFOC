@@ -1,46 +1,40 @@
 //! Capability-driven runner dispatch.
 //!
-//! Runner selection is driven purely by hardware capability `--cfg` flags
-//! emitted from `barefoc.cfg` in `build.rs`, with zero per-board modules.
-//! Shared board services and the runner-agnostic [`sensor`] factory allow
+//! Runner selection is driven purely by hardware capability --cfg flags
+//! emitted from barefoc.cfg in build.rs, with zero per-board modules.
+//! Shared board services and the runner-agnostic sensor factory allow
 //! multiple motor topologies to run concurrently on hybrid boards.
 
+#[cfg(all(has_foc, mcu_stm32h503cb))]
+pub mod board;
+#[cfg(all(has_foc, mcu_stm32h503cb))]
+pub mod commands;
+#[cfg(all(has_foc, mcu_stm32h503cb))]
+pub mod comms;
+pub mod motor_channel;
 pub mod sensor;
 #[cfg(topology_half_bridge)]
 pub mod sensorless;
 
-#[cfg(topology_h_bridge)]
+/// Legacy full-featured DC runner retained for DC-only boards until the
+/// unified channel supervisor covers every DC supervisory feature.
+#[cfg(all(has_dc, not(has_foc)))]
 mod dc;
 
-#[cfg(all(topology_half_bridge, drv_drv8311))]
-mod bldc_foc_3pwm;
-
-#[cfg(all(topology_half_bridge, drv_drv8316))]
-mod bldc_foc_6pwm;
-
-#[cfg(topology_stepper)]
-mod stepper;
+#[cfg(has_foc)]
+mod foc;
 
 pub async fn run(spawner: embassy_executor::Spawner) {
-    let dc_fut = async {
-        #[cfg(topology_h_bridge)]
+    #[cfg(all(has_dc, not(has_foc)))]
+    {
         dc::run(spawner).await;
-    };
-
-    let bldc3_fut = async {
-        #[cfg(all(topology_half_bridge, drv_drv8311))]
-        bldc_foc_3pwm::run(spawner).await;
-    };
-
-    let bldc6_fut = async {
-        #[cfg(all(topology_half_bridge, drv_drv8316))]
-        bldc_foc_6pwm::run(spawner).await;
-    };
-
-    let stepper_fut = async {
-        #[cfg(topology_stepper)]
-        stepper::run(spawner).await;
-    };
-
-    embassy_futures::join::join4(dc_fut, bldc3_fut, bldc6_fut, stepper_fut).await;
+    }
+    #[cfg(has_foc)]
+    {
+        foc::run(spawner).await;
+    }
+    #[cfg(not(any(has_dc, has_foc)))]
+    {
+        let _ = spawner;
+    }
 }

@@ -5,13 +5,13 @@ use barefoc_core::control_table::ControlTable;
 pub use barefoc_core::current_sense::dc::DcCurrentSense;
 use barefoc_core::kinematics::{
     CoupledDifferential, DynamicTransmission, EccentricCam, FourBarBranch, FourBarLinkage,
-    LinearGear, LutTransmission,
+    KinematicsConfig, LinearGear, LutTransmission,
 };
 use barefoc_core::motor::dc::DCMotor;
 use barefoc_core::traits::adc::AdcPin;
 use barefoc_drivers::comms::registers::{RegisterError, RegisterId, RegisterValue};
 use barefoc_drivers::comms::RegisterBridge;
-use barefoc_stm32::stm32h5::flash_storage::{KinematicsFlashConfig, MAX_FLASH_LUT_POINTS};
+use barefoc_stm32::stm32h5::flash_storage::MAX_FLASH_LUT_POINTS;
 use barefoc_stm32::stm32h5::H5FlashStorage;
 use embassy_stm32::adc::{Adc, SampleTime};
 use embassy_stm32::i2c::{I2c, Master};
@@ -527,7 +527,7 @@ impl RegisterBridge for SharedServoState {
 /// Canonical runner state stored under [`SHARED_DC`]; the board only adds the
 /// [`SharedServoState`] newtype at the register-bridge boundary.
 pub type DcRunnerState<const N: usize, const S: usize> =
-    barefoc_core::kinematics::DcRunnerState<N, S, KinematicsFlashConfig>;
+    barefoc_core::kinematics::DcRunnerState<N, S, KinematicsConfig<MAX_FLASH_LUT_POINTS>>;
 
 pub const fn new_dc_runner_state() -> DcRunnerState<N_MOTORS, N_SENSORS> {
     let mut sensor_map = [0u8; N_MOTORS];
@@ -547,12 +547,12 @@ pub const fn new_dc_runner_state() -> DcRunnerState<N_MOTORS, N_SENSORS> {
         clamp_coupling_mask(crate::bsp::KINEMATICS_COUPLING_MASK),
         sensor_map,
         joint_names,
-        KinematicsFlashConfig::default_const(),
+        KinematicsConfig::<MAX_FLASH_LUT_POINTS>::default_const(),
     )
 }
 
 pub fn build_dynamic_transmission(
-    kin: &KinematicsFlashConfig,
+    kin: &KinematicsConfig<MAX_FLASH_LUT_POINTS>,
 ) -> DynamicTransmission<MAX_FLASH_LUT_POINTS> {
     barefoc_core::kinematics::build_dynamic_transmission(
         &barefoc_core::kinematics::DynamicTransmissionSpec {

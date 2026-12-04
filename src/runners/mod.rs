@@ -14,20 +14,12 @@ pub mod comms;
 pub mod motor_channel;
 pub mod sensor;
 
-/// Legacy full-featured DC runner retained for DC-only boards until the
-/// unified channel supervisor covers every DC supervisory feature.
-#[cfg(all(has_dc, not(has_foc)))]
-mod dc;
-
-#[cfg(has_foc)]
+/// Unified supervisor for FOC, hybrid, and DC-only boards.
+#[cfg(any(has_foc, has_dc))]
 mod foc;
 
 pub async fn run(spawner: embassy_executor::Spawner) {
-    #[cfg(all(has_dc, not(has_foc)))]
-    {
-        dc::run(spawner).await;
-    }
-    #[cfg(has_foc)]
+    #[cfg(any(has_foc, has_dc))]
     {
         foc::run(spawner).await;
     }

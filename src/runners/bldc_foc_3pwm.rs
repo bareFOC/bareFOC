@@ -993,6 +993,7 @@ pub async fn run(_spawner: Spawner) {
         barefoc_stm32::LowSideFocConfig {
             csa_channels: [18, 19, 3], // PA4=INP18, PA5=INP19, PA6=INP3
             vbus_or_phx_channel: 0,    // PA0=INP0 (COMMON)
+            ph_channels: [1, 14, 15],  // PA1=INP1, PA2=INP14, PA3=INP15 (PH_A/B/C)
             vref_v: 3.3,
             vbus_scale: 11.0,
             ..Default::default()
@@ -1010,6 +1011,16 @@ pub async fn run(_spawner: Spawner) {
             pll_kp: 250.0,
             pll_ki: 10_000.0,
             min_lock_elec_vel_rad_s: 40.0,
+            // Live R_DS(on) + V_dead LUT, bounded online R_s adaptation and
+            // voltage-model residual stall latch (see PORTING_STATUS mode 9).
+            r_ds_on_ls_ohm: 0.021,
+            r_ds_on_tempco_per_c: 0.0039,
+            r_ds_on_ref_temp_c: 25.0,
+            junction_temp_c: 25.0,
+            rs_adapt_enabled: true,
+            stall_residual_v: 0.75,
+            stall_hold_s: 0.001,
+            ..Default::default()
         },
     );
     let mut ortega_target_elec_vel: f32 = 0.0;
@@ -1851,6 +1862,41 @@ pub async fn run(_spawner: Spawner) {
                     table_set!(0x48, &voltage_limit.to_le_bytes());
                     store_f32(&VOLTAGE_LIMIT_BITS, voltage_limit);
                     creply!("[CMD] voltage limit={}mV", (voltage_limit * 1000.0) as i32);
+                }
+                b'L' => {
+                    input_buf.copy_within(1..input_len, 0);
+                    input_len -= 1;
+                    if armed {
+                        creply!("[CMD] L sweep needs idle (send 0 to disarm)");
+                    } else {
+                        driver.enable();
+                        low_side_adc.init();
+                        low_side_adc.calibrate_zero_offsets(16);
+                        let cfg = barefoc_core::motor::SweepConfig::default();
+                        let result = barefoc_core::motor::run_didt_sweep(
+                            barefoc_core::motor::CommissioningMotor::Outrunner5010,
+                            &cfg,
+                            |ua, ub| {
+                                barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, ua, ub);
+                            },
+                            || {
+                                low_side_adc
+                                    .poll_sample()
+                                    .map(|s| (s.i_abc.0, s.i_abc.1, s.i_abc.2))
+                            },
+                        );
+                        driver.set_pwm(0.0, 0.0, 0.0);
+                        match result {
+                            Some(r) => creply!(
+                                "[CMD] di/dt sweep R={}mOhm Ld={}uH Lq={}uH r2={}%",
+                                (r.r_eff_ohm * 1000.0) as i32,
+                                (r.l_d_h * 1_000_000.0) as i32,
+                                (r.l_q_h * 1_000_000.0) as i32,
+                                (r.quality * 100.0) as i32
+                            ),
+                            None => creply!("[CMD] di/dt sweep failed: weak excitation or implausible fit"),
+                        }
+                    }
                 }
                 b'E' => {
                     let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
@@ -2785,13 +2831,15 @@ pub async fn run(_spawner: Spawner) {
             for sub in 0..20u32 {
                 let t_us = Instant::now().as_micros();
                 let sub_dt = 50e-6f32;
-                if let Some(s) = low_side_adc.poll_sample() {
+                // Pace this 20 kHz tick on the TIM1_TRGO-injected JEOS frame so the
+                // current loop runs exactly once per PWM period instead of drifting.
+                if let Some(s) = low_side_adc.wait_sample(20_000) {
                     ortega_last_iab = s.i_ab;
-                    ortega_last_vbus = barefoc_stm32::Stm32LowSideFocAdc::infer_vbus_from_phx(
-                        s.v_bus,
-                        0.5,
-                        supply_voltage,
-                    );
+                    // Live V_bus from the TIM1_TRGO2 (V7/CC4) PH_max frame; hold the
+                    // previous estimate until the first regular scan completes.
+                    if s.v_bus > 1.0 {
+                        ortega_last_vbus = s.v_bus;
+                    }
                 }
                 let accel = sensorless_cfg.ramp_accel_elec_rad_s2 * sub_dt;
                 let dv = (ortega_target_elec_vel - ortega_ol_vel).clamp(-accel, accel);

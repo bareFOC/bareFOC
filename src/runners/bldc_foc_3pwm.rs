@@ -108,13 +108,18 @@ use barefoc_core::common::pid::PIDController;
 use barefoc_core::common::time::Clock;
 use barefoc_core::math::{_2PI, _SQRT3_2, normalize_angle, sincos, NOT_SET};
 use barefoc_core::drivers::bldc_3pwm::BLDCDriver3PWM;
-use barefoc_core::traits::driver::{BLDCDriver, FOCDriver};
+use barefoc_core::motor::enums::FOCModulationType;
+use barefoc_core::motor::{
+    SensorlessConfig, SensorlessController, SensorlessOutput, SensorlessState, SineStartMode,
+};
+use barefoc_core::traits::driver::{BLDCDriver, FOCDriver, PhaseState};
 use barefoc_core::traits::sensor::Sensor;
 use barefoc_core::kinematics::actuator::MotorControl;
 #[cfg(not(feature = "uart"))]
 use barefoc_multibus::transport::RegServer;
 #[cfg(not(feature = "uart"))]
 use barefoc_stm32::bus_target_i2c::Stm32I2cTarget;
+use barefoc_stm32::{BemfAdcChannels, Stm32H5BemfAdc};
 use barefoc_core::kinematics::{Actuator1DOF, LinearGear};
 use drv83xx_rs::{Drv8311CsaGain, Drv8311HDriver3PWM};
 use mt6xxx_rs::{Mt6701, SpiMode};
@@ -420,6 +425,53 @@ fn apply_vector<D: BLDCDriver>(driver: &mut D, ea: f32, mag: f32) {
     let ub = -0.5 * ualpha + _SQRT3_2 * ubeta + center;
     let uc = -0.5 * ualpha - _SQRT3_2 * ubeta + center;
     driver.set_pwm(ua, ub, uc);
+}
+
+/// Apply a [`SensorlessOutput`] command to the 3-phase bridge (`SpaceVectorPWM`
+/// during slow-start or `Trapezoid_120` with floating phase `PHASE_OFF` during BEMF).
+fn apply_sensorless_output<D: BLDCDriver>(driver: &mut D, out: &SensorlessOutput) {
+    if !out.phases_enabled {
+        driver.set_pwm(0.0, 0.0, 0.0);
+        driver.set_phase_state(
+            PhaseState::PHASE_OFF,
+            PhaseState::PHASE_OFF,
+            PhaseState::PHASE_OFF,
+        );
+        return;
+    }
+
+    if out.modulation == FOCModulationType::Trapezoid_120 {
+        const TRAP_120: [[i8; 3]; 6] = [
+            [0, 1, -1],
+            [-1, 1, 0],
+            [-1, 0, 1],
+            [0, -1, 1],
+            [1, -1, 0],
+            [1, 0, -1],
+        ];
+        let sec = (out.sector % 6) as usize;
+        let row = TRAP_120[sec];
+        let center = driver.params().voltage_limit * 0.5;
+        let sa = if row[0] == 0 { PhaseState::PHASE_OFF } else { PhaseState::PHASE_ON };
+        let sb = if row[1] == 0 { PhaseState::PHASE_OFF } else { PhaseState::PHASE_ON };
+        let sc = if row[2] == 0 { PhaseState::PHASE_OFF } else { PhaseState::PHASE_ON };
+        driver.set_phase_state(sa, sb, sc);
+        let ua = if row[0] == 0 { center } else { row[0] as f32 * out.uq + center };
+        let ub = if row[1] == 0 { center } else { row[1] as f32 * out.uq + center };
+        let uc = if row[2] == 0 { center } else { row[2] as f32 * out.uq + center };
+        driver.set_pwm(ua, ub, uc);
+    } else {
+        driver.set_phase_state(
+            PhaseState::PHASE_ON,
+            PhaseState::PHASE_ON,
+            PhaseState::PHASE_ON,
+        );
+        if out.ud != 0.0 {
+            apply_vector(driver, normalize_angle(out.electrical_angle - PI * 0.5), out.ud);
+        } else {
+            apply_vector(driver, out.electrical_angle, out.uq);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -912,6 +964,13 @@ pub async fn run(_spawner: Spawner) {
     );
     let mut act = Actuator1DOF::new(rot, gear, out_enc, pid_joint)
         .with_downsample(JOINT_OUTER_EVERY);
+
+    // ---- Sensorless BEMF + Sine Slow-Start (mode 8, RTT `B<rad/s>`) ----
+    let mut bemf_adc = Stm32H5BemfAdc::new(BemfAdcChannels::MINIATA, 3.3, 11.0);
+    let mut bemf_adc_initialized = false;
+    let mut sensorless_cfg = SensorlessConfig::default();
+    let mut sensorless_ctrl = SensorlessController::new(sensorless_cfg);
+    let mut sensorless_target_elec_vel: f32 = 0.0;
 
     // ---- Controller state --------------------------------------------------
     let mut armed = false;
@@ -1743,6 +1802,56 @@ pub async fn run(_spawner: Spawner) {
                     store_f32(&VOLTAGE_LIMIT_BITS, voltage_limit);
                     creply!("[CMD] voltage limit={}mV", (voltage_limit * 1000.0) as i32);
                 }
+                b'M' if !armed => {
+                    input_buf.copy_within(1..input_len, 0);
+                    input_len -= 1;
+                    sensorless_cfg.sine_start_mode = match sensorless_cfg.sine_start_mode {
+                        SineStartMode::CurrentIf => SineStartMode::VoltageVf,
+                        SineStartMode::VoltageVf => SineStartMode::CurrentIf,
+                    };
+                    sensorless_ctrl = SensorlessController::new(sensorless_cfg);
+                    creply!(
+                        "[CMD] sensorless slow-start mode={}",
+                        match sensorless_cfg.sine_start_mode {
+                            SineStartMode::CurrentIf => "I/f",
+                            SineStartMode::VoltageVf => "V/f",
+                        }
+                    );
+                }
+                b'B' => {
+                    let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
+                    if let Some(pos) = end_idx {
+                        if let Some(vel_mech) = parse_deg_slice(&input_buf[1..1 + pos]) {
+                            if !bemf_adc_initialized {
+                                bemf_adc.init();
+                                bemf_adc_initialized = true;
+                            }
+                            sensorless_cfg.voltage_limit = voltage_limit;
+                            sensorless_ctrl = SensorlessController::new(sensorless_cfg);
+                            sensorless_target_elec_vel = vel_mech * POLE_PAIRS;
+                            mode = 8;
+                            armed = true;
+                            fault = 0;
+                            driver.enable();
+                            RUN_STATE.store(1, Ordering::Relaxed);
+                            FAULT_CODE.store(0, Ordering::Relaxed);
+                            creply!(
+                                "[CMD] sensorless BEMF target={}mrad/s",
+                                (vel_mech * 1000.0) as i32
+                            );
+                        } else {
+                            creply!("[CMD] usage: B<rad/s>  e.g. B40");
+                        }
+                        let consume = (1 + pos + 1).min(input_len);
+                        input_buf.copy_within(consume..input_len, 0);
+                        input_len -= consume;
+                    } else if input_len >= 16 {
+                        input_buf.copy_within(1..input_len, 0);
+                        input_len -= 1;
+                    } else {
+                        break;
+                    }
+                }
                 b'f' if !armed => {
                     input_buf.copy_within(1..input_len, 0);
                     input_len -= 1;
@@ -2378,6 +2487,27 @@ pub async fn run(_spawner: Spawner) {
             }
         } else if armed && mode == 2 {
             // sweep mode already applied; no velocity loop
+        } else if armed && mode == 8 {
+            // Sensorless BEMF + Sine Slow-Start (MT6701 remains active for passive telemetry).
+            bemf_adc.set_floating_phase(sensorless_ctrl.bemf().floating_phase());
+            let (phase_v, common_v) = match bemf_adc.poll_sample() {
+                Some(s) => (s.phase_v, s.common_v),
+                None => (0.0, 0.0),
+            };
+            let out = sensorless_ctrl.step(
+                now.as_micros(),
+                sensorless_target_elec_vel,
+                None,
+                phase_v,
+                common_v,
+            );
+            apply_sensorless_output(&mut driver, &out);
+            applied_voltage = out.uq.abs();
+            store_f32(&APPLIED_VOLTAGE_BITS, applied_voltage);
+            store_f32(&MOT_VEL_TARGET_BITS, sensorless_target_elec_vel / POLE_PAIRS);
+            if matches!(out.state, SensorlessState::Fault(_)) {
+                fault = 5;
+            }
         } else if !armed && applied_voltage != 0.0 {
             applied_voltage = 0.0;
             driver.set_pwm(0.0, 0.0, 0.0);

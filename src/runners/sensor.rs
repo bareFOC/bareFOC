@@ -220,7 +220,11 @@ impl<I2C: embedded_hal::i2c::I2c, SPI: embedded_hal::spi::SpiDevice, C: Clock>
         let bus_addr = table.sensor_bus_addr(slot);
         let cfg = table.sensor_config();
         match sensor_type {
-            SensorType::None | SensorType::Virtual | SensorType::Qei | SensorType::Hall => {
+            SensorType::None
+            | SensorType::Virtual
+            | SensorType::Qei
+            | SensorType::Hall
+            | SensorType::SensorlessBemf => {
                 Self::fallback()
             }
             SensorType::Tmag5273 => match i2c {

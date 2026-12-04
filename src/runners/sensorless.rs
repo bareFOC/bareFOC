@@ -13,6 +13,7 @@ use barefoc_core::motor::{
     HfiConfig, HybridHfiObserver, OrtegaConfig, RotorEstimator, SensorlessConfig,
     SensorlessController, SensorlessOutput,
 };
+use barefoc_core::traits::adc::{BemfSampler, LowSideFocSampler};
 use barefoc_core::traits::driver::BLDCDriver;
 
 /// Selectable universal sensorless operating mode.
@@ -123,5 +124,54 @@ impl UniversalSensorless {
         let u_beta = se * u_d + ce * u_q;
         drive_alpha_beta_voltage(driver, u_alpha, u_beta);
         est
+    }
+
+    /// Hardware-agnostic Option A tick reading directly from any [`BemfSampler`].
+    pub fn step_bemf_sampled<D: BLDCDriver, S: BemfSampler>(
+        &mut self,
+        driver: &mut D,
+        sampler: &mut S,
+        now_us: u64,
+        target_elec_vel: f32,
+        measured_iq_amps: Option<f32>,
+    ) -> SensorlessOutput {
+        sampler.set_floating_phase(self.bemf_ctrl.bemf().floating_phase());
+        let sample = sampler
+            .poll_bemf_sample()
+            .map(|s| (s.phase_v, s.common_v));
+        self.step_bemf(driver, now_us, target_elec_vel, measured_iq_amps, sample)
+    }
+
+    /// Hardware-agnostic Option B1 tick reading directly from any [`LowSideFocSampler`].
+    pub fn step_ortega_sampled<D: BLDCDriver, S: LowSideFocSampler>(
+        &mut self,
+        driver: &mut D,
+        sampler: &S,
+        target_elec_vel: f32,
+        uq_volts: f32,
+        fallback_vbus: f32,
+        dt_s: f32,
+    ) -> EstimatorOutput {
+        let (i_ab, v_bus) = match sampler.poll_foc_sample() {
+            Some(s) => (s.i_ab, s.v_bus),
+            None => ((0.0, 0.0), fallback_vbus),
+        };
+        self.step_ortega(driver, target_elec_vel, uq_volts, i_ab, v_bus, dt_s)
+    }
+
+    /// Hardware-agnostic Option B2 tick reading directly from any [`LowSideFocSampler`].
+    pub fn step_hfi_sampled<D: BLDCDriver, S: LowSideFocSampler>(
+        &mut self,
+        driver: &mut D,
+        sampler: &S,
+        uq_volts: f32,
+        fallback_vbus: f32,
+        dt_s: f32,
+    ) -> EstimatorOutput {
+        let (i_ab, v_bus) = match sampler.poll_foc_sample() {
+            Some(s) => (s.i_ab, s.v_bus),
+            None => ((0.0, 0.0), fallback_vbus),
+        };
+        self.step_hfi(driver, uq_volts, i_ab, v_bus, dt_s)
     }
 }

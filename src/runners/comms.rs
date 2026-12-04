@@ -58,8 +58,8 @@ fn bootloader_write_hook(frame: &[u8]) {
                 ACTIVE_NODE_ID.load(Ordering::Relaxed)
             }
         };
-        let mb = SoftResetMailbox::new(REQUEST_CANBOOT, active_node_id, 1);
-        unsafe { write_soft_reset_mailbox(&mb) };
+        let mb = SoftResetMailbox::new(active_node_id, 1);
+        write_soft_reset_mailbox(&mb);
         crate::hal::watchdog_clear_boot_guard();
         #[cfg(has_bootloader)]
         barefoc_stm32::bootloader::enter_bareboot(barefoc_stm32::bootloader::default_target());
@@ -368,26 +368,6 @@ pub fn build_multibus_map(
 ) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192> {
     let mut multibus_map = multi_motor_profile(*initial_motors);
 
-    use barefoc_drivers::comms::registers::RegisterId;
-    let _ = multibus_map.set(
-        RegisterId::SensorBusFreqHz.aligned_offset(),
-        &initial_motors[0].sensor_bus_freq_hz.to_le_bytes(),
-    );
-    let m0 = &initial_motors[0];
-    for (off, val) in [
-        (RegisterId::SensorRange.aligned_offset(), m0.sensor_range),
-        (RegisterId::SensorAveraging.aligned_offset(), m0.sensor_averaging),
-        (RegisterId::SensorCrcEnable.aligned_offset(), m0.sensor_crc_enable),
-        (RegisterId::SensorTempco.aligned_offset(), m0.sensor_tempco),
-        (RegisterId::SensorReadMode.aligned_offset(), m0.sensor_read_mode),
-        (RegisterId::SensorGainChannel.aligned_offset(), m0.sensor_gain_channel),
-        (RegisterId::SensorGain.aligned_offset(), m0.sensor_gain),
-        (RegisterId::SensorOffset1.aligned_offset(), m0.sensor_offset_1 as u8),
-        (RegisterId::SensorOffset2.aligned_offset(), m0.sensor_offset_2 as u8),
-    ] {
-        let _ = multibus_map.set(off, &[val]);
-    }
-
     let _ = register_save_config_hook(&mut multibus_map, multibus_save_config_hook);
     let _ = register_coupling_mask_hook(&mut multibus_map, coupling_mask_hook);
 
@@ -399,25 +379,21 @@ pub fn build_multibus_map(
         }
         (s.coupling_mask, smap4)
     });
-    let _ = multibus_map.set(REG_COUPLING_MASK_OFFSET, &[boot_coupling]);
-    let _ = multibus_map.set(REG_SENSOR_MAP_MULTIBUS, &boot_smap);
-    let mask_ids = [
-        barefoc_drivers::comms::registers::RegisterId::Sensor0SupportedMask,
-        barefoc_drivers::comms::registers::RegisterId::Sensor1SupportedMask,
-        barefoc_drivers::comms::registers::RegisterId::Sensor2SupportedMask,
-        barefoc_drivers::comms::registers::RegisterId::Sensor3SupportedMask,
-    ];
-    for (slot_idx, id) in mask_ids.iter().enumerate() {
-        let encoded = if let Some(meta) = crate::bsp::SENSOR_SLOTS.get(slot_idx) {
-            barefoc_core::control_table::encode_slot_supported_mask(
+    let mut slot_masks = [barefoc_core::control_table::SENSOR_MASK_LOCKED_BIT; 4];
+    for (slot_idx, slot_mask) in slot_masks.iter_mut().enumerate() {
+        if let Some(meta) = crate::bsp::SENSOR_SLOTS.get(slot_idx) {
+            *slot_mask = barefoc_core::control_table::encode_slot_supported_mask(
                 meta.supported_mask,
                 meta.runtime_configurable,
-            )
-        } else {
-            barefoc_core::control_table::SENSOR_MASK_LOCKED_BIT
-        };
-        let _ = multibus_map.set(reg_offset(*id), &encoded.to_le_bytes());
+            );
+        }
     }
+    barefoc_multibus::seed_kinematics_boot_state(
+        &mut multibus_map,
+        boot_coupling,
+        &boot_smap,
+        &slot_masks,
+    );
     let _ = register_sensor_map_hook(&mut multibus_map, sensor_map_hook);
 
     const OFF_CMD_SCAN: u16 = barefoc_drivers::comms::registers::RegisterId::CmdScanSensors.aligned_offset();

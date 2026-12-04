@@ -10,12 +10,27 @@
 //!     between supervisor ticks, so BLDC channels update their modulation
 //!     much faster than the 1 kHz DC/H-bridge channels.
 
+use core::cell::RefCell;
 use embassy_executor::Spawner;
-use rtt_target::{rprintln, rtt_init_print};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex;
+use rtt_target::{rprintln, rtt_init, set_print_channel, DownChannel};
+
+pub static RTT_DOWN: Mutex<CriticalSectionRawMutex, RefCell<Option<DownChannel>>> =
+    Mutex::new(RefCell::new(None));
 
 /// Runs the unified hybrid supervisor.
 pub async fn run(_spawner: Spawner) {
-    rtt_init_print!();
+    let channels = rtt_init! {
+        up: {
+            0: { size: 4096, mode: rtt_target::ChannelMode::NoBlockSkip, name: "Terminal" }
+        }
+        down: {
+            0: { size: 128, name: "Terminal" }
+        }
+    };
+    set_print_channel(channels.up.0);
+    RTT_DOWN.lock(|c| *c.borrow_mut() = Some(channels.down.0));
     rprintln!(
         "{} BareFOC hybrid starting ({} Hz)...",
         crate::bsp::BOARD_NAME,
@@ -25,9 +40,7 @@ pub async fn run(_spawner: Spawner) {
     #[cfg(mcu_stm32h503cb)]
     let mut p = {
         let mut config = embassy_stm32::Config::default();
-        config.rcc.hsi = Some(embassy_stm32::rcc::HSIPrescaler::Div1);
-        config.rcc.sys = embassy_stm32::rcc::Sysclk::Hsi;
-        config.rcc.voltage_scale = embassy_stm32::rcc::VoltageScale::Scale3;
+        config.rcc.mux.spi2sel = embassy_stm32::pac::rcc::vals::Spisel::Per;
         embassy_stm32::init(config)
     };
     #[cfg(mcu_stm32g431cb)]

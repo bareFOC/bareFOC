@@ -1,7 +1,5 @@
-mod commands;
 #[cfg(any(bus_i3c, bus_i2c))]
-mod comms;
-mod state;
+use crate::runners::comms;
 
 use core::cell::RefCell;
 use core::sync::atomic::Ordering;
@@ -49,8 +47,8 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 use rtt_target::{rprintln, DownChannel};
 
 use crate::bsp::{N_MOTORS, N_SENSORS};
-use commands::handle_unified_command;
-    use state::{
+use crate::runners::commands::handle_unified_command;
+use crate::runners::board::{
         build_dynamic_transmission, clamp_coupling_mask, derive_uid_node_id,
         read_internal_temperature, read_soft_reset_mailbox, write_soft_reset_mailbox,
         AssemblyDCMotor, DCMotorType, DcCurrentSense, DcSensor, EmbassyClock, MotorSensorType,
@@ -1392,7 +1390,7 @@ async fn motor_task(
             table.write_f32(REG_PRESENT_VELOCITY, shaft_vels[0]);
 
             if !motors.iter().any(|m| m.enabled != 0)
-                && (crate::runners::dc::state::SCAN_SENSORS_REQUESTED
+                && (crate::runners::board::SCAN_SENSORS_REQUESTED
                     .swap(false, Ordering::Relaxed)
                     || table.check_and_clear_scan_sensors_request())
             {
@@ -1430,11 +1428,11 @@ async fn motor_task(
                 };
                 let _ = i2c1_bus.set_bus_frequency_hz(restore_hz);
                 table.set_scan_results(&found[..count]);
-                crate::runners::dc::state::SCAN_RESULTS_DIRTY.store(true, Ordering::Release);
+                crate::runners::board::SCAN_RESULTS_DIRTY.store(true, Ordering::Release);
                 rprintln!("Scan: {}", count);
             }
 
-            if crate::runners::dc::state::SENSOR_PROXY_REQUESTED.swap(false, Ordering::AcqRel) {
+            if crate::runners::board::SENSOR_PROXY_REQUESTED.swap(false, Ordering::AcqRel) {
                 let any_armed = motors.iter().any(|m| m.enabled != 0);
                 let req = SHARED_DC.lock(|dc| dc.borrow().sensor_proxy);
                 let shared_i2c: &'static RefCell<I2c<'static, Blocking, Master>> = unsafe {
@@ -1449,7 +1447,7 @@ async fn motor_task(
                     s.sensor_proxy.data = rx_data;
                     s.sensor_proxy_status = status;
                 });
-                crate::runners::dc::state::SENSOR_PROXY_RESULT_DIRTY
+                crate::runners::board::SENSOR_PROXY_RESULT_DIRTY
                     .store(true, Ordering::Release);
             }
 
@@ -1480,7 +1478,7 @@ async fn motor_task(
                     m.disable();
                 }
                 let active_node_id = table.node_id();
-                let mb = SoftResetMailbox::new(REQUEST_CANBOOT, active_node_id, 1);
+                let mb = SoftResetMailbox::new(active_node_id, 1);
                 unsafe { write_soft_reset_mailbox(&mb) };
                 crate::hal::watchdog_clear_boot_guard();
                 barefoc_stm32::bootloader::enter_bareboot(
@@ -1625,7 +1623,7 @@ pub async fn run(_spawner: Spawner) {
 
     let uart: Option<Uart<'static, Blocking>> = None;
 
-    let mailbox = unsafe { read_soft_reset_mailbox() };
+    let mailbox = read_soft_reset_mailbox();
     let (dynamic_node_id, mailbox_valid) = match mailbox {
         Some(mb) => (mb.dynamic_node_id, true),
         None => (0, false),

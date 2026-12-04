@@ -9,56 +9,11 @@
 //! Upstream reference: source/Arduino-FOC/src/common/base_classes/FOCMotor.cpp
 //! and source/Arduino-FOC/src/BLDCMotor.cpp.
 
-use core::cell::RefCell;
-
 use barefoc_core::common::time::Clock;
 use barefoc_core::kinematics::MotorControl;
-use embedded_hal::digital::OutputPin;
-use embedded_hal::spi::{Operation, SpiBus, SpiDevice};
+pub use barefoc_core::sensors::SharedSpiDevice;
 
 use crate::hal::EmbassyClock;
-
-/// Shared SPI bus adapter: asserts one CS, runs the transaction, releases it.
-///
-/// Port of the shared-SPI arbitration used by the SimpleFOC drivers'
-/// SPIWrapper (see source/Arduino-FOC-drivers/src/encoders/SPIWrapper.cpp).
-pub struct SharedSpiDevice<'a, BUS, CS> {
-    bus: &'a RefCell<BUS>,
-    cs: CS,
-}
-
-impl<'a, BUS: SpiBus, CS: OutputPin> SharedSpiDevice<'a, BUS, CS> {
-    /// Creates a shared device handle for one chip-select line.
-    pub fn new(bus: &'a RefCell<BUS>, mut cs: CS) -> Self {
-        let _ = cs.set_high();
-        Self { bus, cs }
-    }
-}
-
-impl<BUS: SpiBus, CS: OutputPin> embedded_hal::spi::ErrorType for SharedSpiDevice<'_, BUS, CS> {
-    type Error = BUS::Error;
-}
-
-impl<BUS: SpiBus, CS: OutputPin> SpiDevice for SharedSpiDevice<'_, BUS, CS> {
-    fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
-        let mut bus = self.bus.borrow_mut();
-        let _ = self.cs.set_low();
-        let result = (|| {
-            for op in operations {
-                match op {
-                    Operation::Read(buf) => bus.read(buf)?,
-                    Operation::Write(buf) => bus.write(buf)?,
-                    Operation::Transfer(r, w) => bus.transfer(r, w)?,
-                    Operation::TransferInPlace(buf) => bus.transfer_in_place(buf)?,
-                    Operation::DelayNs(_) => {}
-                }
-            }
-            Ok(())
-        })();
-        let _ = self.cs.set_high();
-        result
-    }
-}
 
 /// One motor channel backed by a concrete topology driver.
 ///
@@ -246,53 +201,223 @@ macro_rules! assemble_motor_channels {
             let _ = driver.init();
             driver.disable();
 
-            let clock = &$crate::hal::CLOCK;
-            let mut motor: BLDCMotor<
-                '_,
-                _,
-                _,
-                barefoc_core::current_sense::generic::GenericCurrentSense<
-                    fn() -> barefoc_core::math::PhaseCurrent,
-                    $crate::hal::EmbassyClock,
-                >,
-                $crate::hal::EmbassyClock,
-            > = BLDCMotor::new(
-                $crate::bsp::POLE_PAIRS as i32,
-                0.5,
-                100.0,
-                0.0,
-                0.0,
-                clock,
-            );
-            motor.link_driver(driver);
-            motor.link_sensor(encoder);
-            motor.config.foc_modulation = FOCModulationType::SpaceVectorPWM;
-            motor.config.torque_controller = TorqueControlType::voltage;
-            motor.config.controller = MotionControlType::velocity;
-            motor.config.voltage_limit = 1.5;
-            motor.config.voltage_sensor_align = 2.0;
-            motor.config.PID_velocity.set_p(0.25);
-            motor.config.PID_velocity.set_i(3.5);
-            motor.config.PID_velocity.set_d(0.001);
-            motor.config.PID_velocity.set_output_ramp(100.0);
-            motor.config.LPF_velocity.set_tf(0.015);
-            let _ = motor.init();
-            let _ = motor.init_foc(clock);
+            // Ensure PA4/PA5/PA6 analog mode is enabled for LowSideFocAdc.
+            #[cfg(mcu_stm32h503cb)]
+            {
+                use embassy_stm32::pac;
+                pac::GPIOA.moder().modify(|w| {
+                    w.set_moder(4, pac::gpio::vals::Moder::Analog);
+                    w.set_moder(5, pac::gpio::vals::Moder::Analog);
+                    w.set_moder(6, pac::gpio::vals::Moder::Analog);
+                });
+            }
 
-            let mut ticker = Ticker::every(Duration::from_millis(1));
-            let mut loop_count: u32 = 0;
+            let mut encoder = encoder;
+            let clock = &$crate::hal::CLOCK;
+            let mut low_side_adc = barefoc_stm32::foc_adc::Stm32LowSideFocAdc::new(
+                barefoc_stm32::foc_adc::LowSideFocConfig {
+                    csa_channels: [18, 19, 3], // PA4=INP18, PA5=INP19, PA6=INP3
+                    vbus_or_phx_channel: 0,    // PA0=INP0
+                    ph_channels: [1, 14, 15],  // PA1=INP1, PA2=INP14, PA3=INP15
+                    csa_gain_v_per_a: 0.50,
+                    ..Default::default()
+                },
+                barefoc_stm32::foc_adc::SampleProfile::LowSideFoc,
+            );
+            let mut sensorless = barefoc_core::motor::UniversalSensorless::new(
+                barefoc_core::motor::SensorlessConfig::default(),
+                barefoc_core::motor::OrtegaConfig {
+                    r_eff_ohm: 0.255,
+                    l_q_h: 18e-6,
+                    lambda_m_wb: 0.00022,
+                    v_dead_v: 0.0,
+                    gamma: 1.0e9,
+                    dc_offset_gain: 0.0,
+                    pll_kp: 250.0,
+                    pll_ki: 10_000.0,
+                    min_lock_elec_vel_rad_s: 25.0,
+                    rs_adapt_enabled: false,
+                    ..Default::default()
+                },
+                barefoc_core::motor::HfiConfig::default(),
+            );
+            sensorless.id_if_amps = 0.8;
+            sensorless.iq_if_amps = 1.2;
+            sensorless.ramp_accel_elec_rad_s2 = 5.0;
+
+            rprintln!("Miniata Ortega FOC ready (DISARMED). Cmds: E<rad/s>[,<sec>] s I<iq> D<id> C<accel> V<vlim> U<vbus>");
+
+            let mut armed = false;
+            let mut target_elec_vel = 0.0f32;
+            let mut supply_voltage = 5.0f32;
+            let mut voltage_limit = 1.5f32;
+            let mut tick: u32 = 0;
+            let mut end_tick: u32 = 0;
+            let mut prev_mot_pos = 0.0f32;
+            let mut mot_vel = 0.0f32;
+            let mut last_i_ab = (0.0f32, 0.0f32);
+            let mut last_i_abc = (0.0f32, 0.0f32, 0.0f32);
+            let mut cmd_buf = [0u8; 64];
+            let mut cmd_len: usize = 0;
+            let pole_pairs = $crate::bsp::POLE_PAIRS as f32;
+
             loop {
-                ticker.next().await;
-                loop_count = loop_count.wrapping_add(1);
-                let target = motor.shaft_angle();
-                motor.move_motor(target, clock);
-                motor.loop_foc(clock);
-                if loop_count % 1000 == 0 {
-                    rprintln!(
-                        "ang={} vel={}",
-                        (motor.shaft_angle() * 1000.0) as i32,
-                        (motor.shaft_velocity() * 1000.0) as i32
-                    );
+                tick = tick.wrapping_add(1);
+
+                // Drain RTT down channel for commands.
+                $crate::runners::foc::RTT_DOWN.lock(|c| {
+                    if let Some(down) = c.borrow_mut().as_mut() {
+                        let space = cmd_buf.len().saturating_sub(cmd_len);
+                        if space > 0 {
+                            let n = down.read(&mut cmd_buf[cmd_len..]);
+                            cmd_len += n;
+                        }
+                    }
+                });
+
+                while let Some(pos) = cmd_buf[..cmd_len]
+                    .iter()
+                    .position(|&b| b == b'\n' || b == b'\r')
+                {
+                    if let Ok(line) = core::str::from_utf8(&cmd_buf[..pos]) {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            let b0 = t.as_bytes()[0];
+                            let arg = t[1..].trim();
+                            match b0 {
+                                b's' | b'S' => {
+                                    armed = false;
+                                    driver.disable();
+                                    rprintln!("[CMD] disarmed");
+                                }
+                                b'I' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.iq_if_amps = v.clamp(0.0, 2.5);
+                                        rprintln!("[CMD] iq_if={}mA", (sensorless.iq_if_amps * 1000.0) as i32);
+                                    }
+                                }
+                                b'D' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.id_if_amps = v.clamp(0.0, 2.0);
+                                        rprintln!("[CMD] id_if={}mA", (sensorless.id_if_amps * 1000.0) as i32);
+                                    }
+                                }
+                                b'C' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ramp_accel_elec_rad_s2 = v.clamp(0.5, 500.0);
+                                        rprintln!("[CMD] accel={}rad/s2", sensorless.ramp_accel_elec_rad_s2 as i32);
+                                    }
+                                }
+                                b'V' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        voltage_limit = v.clamp(0.2, 12.0);
+                                        driver.params_mut().voltage_limit = voltage_limit;
+                                        rprintln!("[CMD] vlim={}mV", (voltage_limit * 1000.0) as i32);
+                                    }
+                                }
+                                b'U' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        supply_voltage = v.clamp(3.0, 24.0);
+                                        driver.params_mut().voltage_power_supply = supply_voltage;
+                                        rprintln!("[CMD] vbus={}mV", (supply_voltage * 1000.0) as i32);
+                                    }
+                                }
+                                b'E' => {
+                                    let (vel_s, dur_s) = match arg.find(',') {
+                                        Some(idx) => (&arg[..idx], barefoc_commander::parse_f32(&arg[idx + 1..]).unwrap_or(0.0)),
+                                        None => (arg, 0.0),
+                                    };
+                                    if let Ok(vel_mech) = barefoc_commander::parse_f32(vel_s) {
+                                        end_tick = if dur_s > 0.0 {
+                                            tick.saturating_add((dur_s * 1000.0) as u32)
+                                        } else {
+                                            0
+                                        };
+                                        if !armed {
+                                            driver.enable();
+                                            driver.set_pwm(0.0, 0.0, 0.0);
+                                            low_side_adc.init();
+                                            low_side_adc.calibrate_zero_offsets(16);
+                                            sensorless.reset();
+                                            armed = true;
+                                        }
+                                        target_elec_vel = vel_mech * pole_pairs;
+                                        rprintln!("[CMD] E target={}mrad/s dur={}ms", (vel_mech * 1000.0) as i32, (dur_s * 1000.0) as i32);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let consume = pos + 1;
+                    cmd_buf.copy_within(consume..cmd_len, 0);
+                    cmd_len -= consume;
+                }
+
+                if armed {
+                    if end_tick != 0 && tick >= end_tick {
+                        armed = false;
+                        driver.disable();
+                        rprintln!("[ORTEGA] timed run done");
+                        continue;
+                    }
+
+                    let v_phase_max = (voltage_limit * 0.5).min(0.70);
+                    let mut last_est = barefoc_core::motor::EstimatorOutput {
+                        electrical_angle: 0.0,
+                        electrical_velocity: 0.0,
+                        lock_confidence: 0.0,
+                        u_dq_injection: (0.0, 0.0),
+                        fi_id_bias: 0.0,
+                    };
+                    for _ in 0..20u32 {
+                        if let Some(s) = low_side_adc.wait_sample(20_000) {
+                            last_i_ab = s.i_ab;
+                            last_i_abc = s.i_abc;
+                        }
+                        last_est = sensorless.step_ortega_if(
+                            &mut driver,
+                            target_elec_vel,
+                            v_phase_max,
+                            last_i_ab,
+                            supply_voltage,
+                            50e-6,
+                        );
+                    }
+
+                    if tick % 100 == 0 {
+                        use barefoc_core::traits::sensor::Sensor as _;
+                        encoder.update(clock);
+                        let mot_pos = encoder.get_angle();
+                        let mut dpos = mot_pos - prev_mot_pos;
+                        if dpos > core::f32::consts::PI {
+                            dpos -= core::f32::consts::TAU;
+                        } else if dpos < -core::f32::consts::PI {
+                            dpos += core::f32::consts::TAU;
+                        }
+                        prev_mot_pos = mot_pos;
+                        mot_vel = mot_vel * 0.5 + (dpos / 0.1) * 0.5;
+                        let mt_el_deg = barefoc_core::math::normalize_angle(mot_pos * pole_pairs).to_degrees() as i32;
+                        let est_el_deg = barefoc_core::math::normalize_angle(last_est.electrical_angle).to_degrees() as i32;
+                        let rpm_k = 30.0 / core::f32::consts::PI;
+                        rprintln!(
+                            "[ORTEGA] est_el={} mt_el={} | ol_rpm={} est_rpm={} mt_rpm={} | i=({},{},{})mA id={} iq={} uq={}mV conf={}",
+                            est_el_deg,
+                            mt_el_deg,
+                            ((sensorless.ol_vel / pole_pairs) * rpm_k) as i32,
+                            ((last_est.electrical_velocity / pole_pairs) * rpm_k) as i32,
+                            (mot_vel * rpm_k) as i32,
+                            (last_i_abc.0 * 1000.0) as i32,
+                            (last_i_abc.1 * 1000.0) as i32,
+                            (last_i_abc.2 * 1000.0) as i32,
+                            (sensorless.last_id * 1000.0) as i32,
+                            (sensorless.last_iq * 1000.0) as i32,
+                            (sensorless.last_uq * 1000.0) as i32,
+                            (last_est.lock_confidence * 100.0) as i32,
+                        );
+                    }
+                } else {
+                    embassy_time::Timer::after_millis(10).await;
                 }
             }
         }

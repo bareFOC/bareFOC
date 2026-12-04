@@ -5,16 +5,14 @@
 //! Shared board services and the runner-agnostic sensor factory allow
 //! multiple motor topologies to run concurrently on hybrid boards.
 
-#[cfg(all(has_foc, mcu_stm32h503cb))]
+#[cfg(any(all(has_foc, mcu_stm32h503cb), all(has_dc, not(has_foc))))]
 pub mod board;
-#[cfg(all(has_foc, mcu_stm32h503cb))]
+#[cfg(any(all(has_foc, mcu_stm32h503cb), all(has_dc, not(has_foc))))]
 pub mod commands;
-#[cfg(all(has_foc, mcu_stm32h503cb))]
+#[cfg(any(all(has_foc, mcu_stm32h503cb), all(has_dc, not(has_foc))))]
 pub mod comms;
 pub mod motor_channel;
 pub mod sensor;
-#[cfg(topology_half_bridge)]
-pub mod sensorless;
 
 /// Legacy full-featured DC runner retained for DC-only boards until the
 /// unified channel supervisor covers every DC supervisory feature.

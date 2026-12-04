@@ -80,78 +80,15 @@ pub const REQUEST_APP: u64 = 0x4649_5348_4150_5031;
 pub const REQUEST_START_APP: u64 = 0x7B06_EC45_A9A8_243D;
 pub const UID_BASE: *const u8 = 0x08FF_F800 as *const u8;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SoftResetMailbox {
-    pub magic: u64,
-    pub dynamic_node_id: u8,
-    pub bus_type: u8,
-    pub flags: u16,
-    pub can_assigned_id: u32,
-    pub reserved: [u8; 12],
-    pub crc32: u32,
-}
+pub use barefoc_stm32::bootloader::{
+    crc32_ieee as calculate_crc32, read_soft_reset_mailbox, write_soft_reset_mailbox,
+    SoftResetMailbox,
+};
 
-pub fn calculate_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
+/// Derive an I2C/I3C node ID from a 12-byte MCU UID via IEEE 802.3 CRC32.
 pub fn derive_uid_node_id(uid: &[u8; 12]) -> u8 {
     let crc = calculate_crc32(uid);
     0x10 + (crc % 97) as u8
-}
-
-impl SoftResetMailbox {
-    pub fn compute_crc(&self) -> u32 {
-        let bytes: [u8; 32] = unsafe { core::mem::transmute_copy(self) };
-        calculate_crc32(&bytes[..28])
-    }
-
-    pub fn is_valid(&self) -> bool {
-        (self.magic == REQUEST_APP
-            || self.magic == REQUEST_CANBOOT
-            || self.magic == REQUEST_START_APP)
-            && (0x08..=0x77).contains(&self.dynamic_node_id)
-            && self.crc32 == self.compute_crc()
-    }
-
-    pub fn new(magic: u64, dynamic_node_id: u8, bus_type: u8) -> Self {
-        let mut mb = Self {
-            magic,
-            dynamic_node_id,
-            bus_type,
-            flags: 0,
-            can_assigned_id: 0,
-            reserved: [0u8; 12],
-            crc32: 0,
-        };
-        mb.crc32 = mb.compute_crc();
-        mb
-    }
-}
-
-pub unsafe fn read_soft_reset_mailbox() -> Option<SoftResetMailbox> {
-    let ptr = SOFT_RESET_MAILBOX_ADDR as *const SoftResetMailbox;
-    let mb = unsafe { core::ptr::read_volatile(ptr) };
-    if mb.is_valid() {
-        Some(mb)
-    } else {
-        None
-    }
-}
-
-pub unsafe fn write_soft_reset_mailbox(mb: &SoftResetMailbox) {
-    let ptr = SOFT_RESET_MAILBOX_ADDR as *mut SoftResetMailbox;
-    unsafe { core::ptr::write_volatile(ptr, *mb) };
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 // ---------------------------------------------------------------------------
@@ -220,127 +157,45 @@ pub fn read_internal_temperature() -> f32 {
 // Shared Servo State & RegisterBridge
 // ---------------------------------------------------------------------------
 #[derive(Clone, Copy)]
-pub struct SharedServoState {
-    pub target: f32,
-    pub current_angle: f32,
-    pub current_velocity: f32,
-    pub current_ma: f32,
-    pub p_angle: f32,
-    pub pid_vel_p: f32,
-    pub pid_vel_i: f32,
-    pub pid_vel_d: f32,
-    pub voltage_limit: f32,
-    pub current_limit: f32,
-    pub velocity_limit: f32,
-    pub min_position_limit: f32,
-    pub max_position_limit: f32,
-    pub stall_timeout_ms: u32,
-    pub hardware_error_status: u16,
-    pub bus_voltage: f32,
-    pub temperature_c: f32,
-    pub calib_cmd: u8,
-    pub enabled: bool,
-    pub status: u8,
-    pub controller_mode: u8,
-    pub sensor_bus_freq_hz: u32,
-    pub sensor_range: u8,
-    pub sensor_averaging: u8,
-    pub sensor_crc_enable: u8,
-    pub sensor_fault_status: u8,
-    pub sensor_tempco: u8,
-    pub sensor_read_mode: u8,
-    pub sensor_gain_channel: u8,
-    pub sensor_gain: u8,
-    pub sensor_offset_1: i8,
-    pub sensor_offset_2: i8,
-    pub mag_x: f32,
-    pub mag_y: f32,
-    pub mag_z: f32,
-    pub mag_norm: f32,
+#[repr(transparent)]
+pub struct SharedServoState(pub barefoc_core::kinematics::SharedServoState);
+
+impl core::ops::Deref for SharedServoState {
+    type Target = barefoc_core::kinematics::SharedServoState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for SharedServoState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl SharedServoState {
     pub const fn new() -> Self {
-        Self {
-            target: 0.0,
-            current_angle: 0.0,
-            current_velocity: 0.0,
-            current_ma: 0.0,
-            p_angle: crate::bsp::RUNTIME_DEFAULTS.pid_angle_p,
-            pid_vel_p: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_p,
-            pid_vel_i: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_i,
-            pid_vel_d: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_d,
-            voltage_limit: crate::bsp::DEFAULT_VOLTAGE_LIMIT,
-            current_limit: crate::bsp::DEFAULT_CURRENT_LIMIT,
-            velocity_limit: crate::bsp::DEFAULT_VELOCITY_LIMIT,
-            min_position_limit: 0.0,
-            max_position_limit: 0.0,
-            stall_timeout_ms: 200,
-            hardware_error_status: 0,
-            bus_voltage: crate::bsp::DEFAULT_VOLTAGE_LIMIT,
-            temperature_c: 25.0,
-            calib_cmd: 0,
-            enabled: false,
-            status: 1,
-            controller_mode: 0,
-            sensor_bus_freq_hz: 1_000_000,
-            sensor_range: 1,
-            sensor_averaging: 0,
-            sensor_crc_enable: 0,
-            sensor_fault_status: 0,
-            sensor_tempco: 0,
-            sensor_read_mode: 0,
-            sensor_gain_channel: 0,
-            sensor_gain: 0,
-            sensor_offset_1: 0,
-            sensor_offset_2: 0,
-            mag_x: 0.0,
-            mag_y: 0.0,
-            mag_z: 0.0,
-            mag_norm: 0.0,
-        }
+        Self(barefoc_core::kinematics::SharedServoState::new_with_defaults(
+            barefoc_core::kinematics::SharedServoDefaults {
+                pid_angle_p: crate::bsp::RUNTIME_DEFAULTS.pid_angle_p,
+                pid_velocity_p: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_p,
+                pid_velocity_i: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_i,
+                pid_velocity_d: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_d,
+                voltage_limit: crate::bsp::DEFAULT_VOLTAGE_LIMIT,
+                current_limit: crate::bsp::DEFAULT_CURRENT_LIMIT,
+                velocity_limit: crate::bsp::DEFAULT_VELOCITY_LIMIT,
+            },
+        ))
     }
 }
 
 impl RegisterBridge for SharedServoState {
     fn read_reg(&self, id: RegisterId) -> Result<RegisterValue, RegisterError> {
+        if let Ok(val) = barefoc_drivers::comms::bridge::read_servo_register(&self.0, id) {
+            return Ok(val);
+        }
         match id {
-            RegisterId::Status => Ok(RegisterValue::U8(self.status)),
-            RegisterId::Target => Ok(RegisterValue::Float(self.target)),
-            RegisterId::Enable => Ok(RegisterValue::U8(if self.enabled { 1 } else { 0 })),
-            RegisterId::ControlMode => Ok(RegisterValue::U8(self.controller_mode)),
-            RegisterId::Angle | RegisterId::SensorAngle => Ok(RegisterValue::Float(self.current_angle)),
-            RegisterId::Velocity | RegisterId::SensorVelocity => {
-                Ok(RegisterValue::Float(self.current_velocity))
-            }
-            RegisterId::CurrentQ | RegisterId::CurrentDC | RegisterId::CurrentA => {
-                Ok(RegisterValue::Float(self.current_ma))
-            }
-            RegisterId::AngPidP => Ok(RegisterValue::Float(self.p_angle)),
-            RegisterId::VelPidP => Ok(RegisterValue::Float(self.pid_vel_p)),
-            RegisterId::VelPidI => Ok(RegisterValue::Float(self.pid_vel_i)),
-            RegisterId::VelPidD => Ok(RegisterValue::Float(self.pid_vel_d)),
-            RegisterId::VoltageLimit => Ok(RegisterValue::Float(self.voltage_limit)),
-            RegisterId::CurrentLimit => Ok(RegisterValue::Float(self.current_limit)),
-            RegisterId::VelocityLimit => Ok(RegisterValue::Float(self.velocity_limit)),
-            RegisterId::MinPositionLimit => Ok(RegisterValue::Float(self.min_position_limit)),
-            RegisterId::MaxPositionLimit => Ok(RegisterValue::Float(self.max_position_limit)),
-            RegisterId::StallTimeoutMs => Ok(RegisterValue::U32(self.stall_timeout_ms)),
-            RegisterId::HardwareErrorStatus => Ok(RegisterValue::U16(self.hardware_error_status)),
-            RegisterId::PresentBusVoltage => Ok(RegisterValue::Float(self.bus_voltage)),
-            RegisterId::PresentTemperature => Ok(RegisterValue::Float(self.temperature_c)),
-            RegisterId::CalibCommand => Ok(RegisterValue::U8(self.calib_cmd)),
-            RegisterId::SensorBusFreqHz => Ok(RegisterValue::U32(self.sensor_bus_freq_hz)),
-            RegisterId::SensorRange => Ok(RegisterValue::U8(self.sensor_range)),
-            RegisterId::SensorAveraging => Ok(RegisterValue::U8(self.sensor_averaging)),
-            RegisterId::SensorCrcEnable => Ok(RegisterValue::U8(self.sensor_crc_enable)),
-            RegisterId::SensorFaultStatus => Ok(RegisterValue::U8(self.sensor_fault_status)),
-            RegisterId::SensorTempco => Ok(RegisterValue::U8(self.sensor_tempco)),
-            RegisterId::SensorReadMode => Ok(RegisterValue::U8(self.sensor_read_mode)),
-            RegisterId::SensorGainChannel => Ok(RegisterValue::U8(self.sensor_gain_channel)),
-            RegisterId::SensorGain => Ok(RegisterValue::U8(self.sensor_gain)),
-            RegisterId::SensorOffset1 => Ok(RegisterValue::U8(self.sensor_offset_1 as u8)),
-            RegisterId::SensorOffset2 => Ok(RegisterValue::U8(self.sensor_offset_2 as u8)),
             RegisterId::NumMotors => Ok(RegisterValue::U8(N_MOTORS as u8)),
             RegisterId::MotorAddress => Ok(RegisterValue::U8(ACTIVE_NODE_ID.load(Ordering::Relaxed))),
             RegisterId::TransmissionType
@@ -519,103 +374,10 @@ impl RegisterBridge for SharedServoState {
     }
 
     fn write_reg(&mut self, id: RegisterId, value: RegisterValue) -> Result<(), RegisterError> {
+        if barefoc_drivers::comms::bridge::write_servo_register(&mut self.0, id, value.clone()).is_ok() {
+            return Ok(());
+        }
         match (id, value) {
-            (RegisterId::Target, RegisterValue::Float(v)) => {
-                self.target = v;
-                Ok(())
-            }
-            (RegisterId::Enable, RegisterValue::U8(v)) => {
-                self.enabled = v > 0;
-                Ok(())
-            }
-            (RegisterId::ControlMode, RegisterValue::U8(v)) => {
-                self.controller_mode = v;
-                Ok(())
-            }
-            (RegisterId::AngPidP, RegisterValue::Float(v)) => {
-                self.p_angle = v;
-                Ok(())
-            }
-            (RegisterId::VelPidP, RegisterValue::Float(v)) => {
-                self.pid_vel_p = v;
-                Ok(())
-            }
-            (RegisterId::VelPidI, RegisterValue::Float(v)) => {
-                self.pid_vel_i = v;
-                Ok(())
-            }
-            (RegisterId::VelPidD, RegisterValue::Float(v)) => {
-                self.pid_vel_d = v;
-                Ok(())
-            }
-            (RegisterId::VoltageLimit, RegisterValue::Float(v)) => {
-                self.voltage_limit = v;
-                Ok(())
-            }
-            (RegisterId::CurrentLimit, RegisterValue::Float(v)) => {
-                self.current_limit = v;
-                Ok(())
-            }
-            (RegisterId::VelocityLimit, RegisterValue::Float(v)) => {
-                self.velocity_limit = v;
-                Ok(())
-            }
-            (RegisterId::MinPositionLimit, RegisterValue::Float(v)) => {
-                self.min_position_limit = v;
-                Ok(())
-            }
-            (RegisterId::MaxPositionLimit, RegisterValue::Float(v)) => {
-                self.max_position_limit = v;
-                Ok(())
-            }
-            (RegisterId::StallTimeoutMs, RegisterValue::U32(v)) => {
-                self.stall_timeout_ms = v;
-                Ok(())
-            }
-            (RegisterId::CalibCommand, RegisterValue::U8(v)) => {
-                self.calib_cmd = v;
-                Ok(())
-            }
-            (RegisterId::SensorBusFreqHz, RegisterValue::U32(v)) => {
-                self.sensor_bus_freq_hz = v;
-                Ok(())
-            }
-            (RegisterId::SensorRange, RegisterValue::U8(v)) => {
-                self.sensor_range = v;
-                Ok(())
-            }
-            (RegisterId::SensorAveraging, RegisterValue::U8(v)) => {
-                self.sensor_averaging = v;
-                Ok(())
-            }
-            (RegisterId::SensorCrcEnable, RegisterValue::U8(v)) => {
-                self.sensor_crc_enable = v;
-                Ok(())
-            }
-            (RegisterId::SensorTempco, RegisterValue::U8(v)) => {
-                self.sensor_tempco = v;
-                Ok(())
-            }
-            (RegisterId::SensorReadMode, RegisterValue::U8(v)) => {
-                self.sensor_read_mode = v;
-                Ok(())
-            }
-            (RegisterId::SensorGainChannel, RegisterValue::U8(v)) => {
-                self.sensor_gain_channel = v;
-                Ok(())
-            }
-            (RegisterId::SensorGain, RegisterValue::U8(v)) => {
-                self.sensor_gain = v;
-                Ok(())
-            }
-            (RegisterId::SensorOffset1, RegisterValue::U8(v)) => {
-                self.sensor_offset_1 = v as i8;
-                Ok(())
-            }
-            (RegisterId::SensorOffset2, RegisterValue::U8(v)) => {
-                self.sensor_offset_2 = v as i8;
-                Ok(())
-            }
             (RegisterId::MotorAddress, RegisterValue::U8(v)) => {
                 if (0x08..=0x77).contains(&v) {
                     ACTIVE_NODE_ID.store(v, Ordering::Relaxed);
@@ -836,33 +598,20 @@ impl<const N: usize, const S: usize> DcRunnerState<N, S> {
 pub fn build_dynamic_transmission(
     kin: &KinematicsFlashConfig,
 ) -> DynamicTransmission<MAX_FLASH_LUT_POINTS> {
-    match kin.transmission_type {
-        1 => DynamicTransmission::Differential(CoupledDifferential::from_matrix([
-            [kin.diff_matrix[0], kin.diff_matrix[1]],
-            [kin.diff_matrix[2], kin.diff_matrix[3]],
-        ])),
-        2 => DynamicTransmission::Lut(LutTransmission::new(
-            kin.lut_mot_min,
-            kin.lut_mot_max,
-            kin.lut_table,
-        )),
-        3 => DynamicTransmission::FourBar(FourBarLinkage::new(
-            kin.linkage_lengths[0],
-            kin.linkage_lengths[1],
-            kin.linkage_lengths[2],
-            kin.linkage_lengths[3],
-            FourBarBranch::Open,
-        )),
-        4 => DynamicTransmission::Cam(EccentricCam::new(
-            kin.linkage_lengths[0],
-            kin.linkage_lengths[1],
-        )),
-        _ => DynamicTransmission::Linear(
-            LinearGear::new(kin.gear_ratio)
-                .with_zero_offset(kin.joint_offset_alpha)
-                .with_backlash(kin.backlash_delta, kin.omega_thresh),
-        ),
-    }
+    barefoc_core::kinematics::build_dynamic_transmission(
+        &barefoc_core::kinematics::DynamicTransmissionSpec {
+            transmission_type: kin.transmission_type,
+            gear_ratio: kin.gear_ratio,
+            joint_offset_alpha: kin.joint_offset_alpha,
+            backlash_delta: kin.backlash_delta,
+            omega_thresh: kin.omega_thresh,
+            diff_matrix: kin.diff_matrix,
+            linkage_lengths: kin.linkage_lengths,
+            lut_mot_min: kin.lut_mot_min,
+            lut_mot_max: kin.lut_mot_max,
+            lut_table: kin.lut_table,
+        },
+    )
 }
 
 pub static SHARED_DC: Mutex<CriticalSectionRawMutex, RefCell<DcRunnerState<N_MOTORS, N_SENSORS>>> =

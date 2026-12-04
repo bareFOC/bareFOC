@@ -2773,7 +2773,12 @@ pub async fn run(_spawner: Spawner) {
             } else {
                 ortega_ol_ea
             };
-            apply_vector(&mut driver, ea, applied_voltage);
+            let (se, ce) = sincos(ea);
+            barefoc_core::motor::drive_alpha_beta_voltage(
+                &mut driver,
+                -se * applied_voltage,
+                ce * applied_voltage,
+            );
             store_f32(&APPLIED_VOLTAGE_BITS, applied_voltage);
             store_f32(&MOT_VEL_TARGET_BITS, ortega_target_elec_vel / POLE_PAIRS);
             if tick % 50 == 0 {

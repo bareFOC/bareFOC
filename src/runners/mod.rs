@@ -6,6 +6,8 @@
 //! multiple motor topologies to run concurrently on hybrid boards.
 
 pub mod sensor;
+#[cfg(topology_half_bridge)]
+pub mod sensorless;
 
 #[cfg(topology_h_bridge)]
 mod dc;

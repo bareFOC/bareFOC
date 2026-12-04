@@ -991,6 +991,8 @@ pub async fn run(_spawner: Spawner) {
     // ---- Option B1 Active-Flux Ortega benchmark (mode 9, RTT `F<rad/s>`) ----
     let low_side_adc = barefoc_stm32::Stm32LowSideFocAdc::new(
         barefoc_stm32::LowSideFocConfig {
+            csa_channels: [18, 19, 3], // PA4=INP18, PA5=INP19, PA6=INP3
+            vbus_or_phx_channel: 0,    // PA0=INP0 (COMMON)
             vref_v: 3.3,
             vbus_scale: 11.0,
             ..Default::default()

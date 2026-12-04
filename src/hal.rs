@@ -116,6 +116,25 @@ pub fn configure_g4_clocks() -> embassy_stm32::Config {
 }
 
 /// Exclusive SPI device wrapper asserting chip-select around each transaction.
+/// System clock implementing [`barefoc_core::common::time::Clock`] via Embassy
+/// [`embassy_time::Instant`].
+///
+/// Upstream reference: source/Arduino-FOC/src/common/FOCMotor.h (`_micros()`).
+#[derive(Clone, Copy)]
+pub struct EmbassyClock;
+
+pub static CLOCK: EmbassyClock = EmbassyClock;
+
+impl barefoc_core::common::time::Clock for EmbassyClock {
+    fn now_us(&self) -> u32 {
+        embassy_time::Instant::now().as_micros() as u32
+    }
+
+    fn delay_ms(&self, ms: u32) {
+        embassy_time::block_for(embassy_time::Duration::from_millis(ms as u64));
+    }
+}
+
 pub struct ExclusiveSpiDevice<BUS, CS> {
     bus: BUS,
     cs: CS,

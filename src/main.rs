@@ -11,11 +11,7 @@ pub mod bsp {
     include!(concat!(env!("OUT_DIR"), "/bsp_generated.rs"));
 }
 
-#[cfg(drv_drv8311)]
-mod control_table;
 mod hal;
-#[cfg(drv_drv8311)]
-mod nvm_config;
 mod runners;
 
 #[embassy_executor::main]

@@ -1836,7 +1836,7 @@ pub async fn run(_spawner: Spawner) {
                     store_f32(&VOLTAGE_LIMIT_BITS, voltage_limit);
                     creply!("[CMD] voltage limit={}mV", (voltage_limit * 1000.0) as i32);
                 }
-                b'F' => {
+                b'E' => {
                     let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
                     if let Some(pos) = end_idx {
                         if let Some(vel_mech) = parse_deg_slice(&input_buf[1..1 + pos]) {
@@ -1851,9 +1851,10 @@ pub async fn run(_spawner: Spawner) {
                             driver.enable();
                             RUN_STATE.store(1, Ordering::Relaxed);
                             FAULT_CODE.store(0, Ordering::Relaxed);
+                            table_set!(0x02, &[9u8]);
                             creply!("[CMD] Option B1 Ortega target={}mrad/s", (vel_mech * 1000.0) as i32);
                         } else {
-                            creply!("[CMD] usage: F<rad/s>  e.g. F40");
+                            creply!("[CMD] usage: E<rad/s>  e.g. E40");
                         }
                         let consume = (1 + pos + 1).min(input_len);
                         input_buf.copy_within(consume..input_len, 0);
@@ -2801,9 +2802,10 @@ pub async fn run(_spawner: Spawner) {
         }
 
         // ---- Sensor cutoff / CRC fault & unified safety disarm ------------
-        // In sensorless mode (mode == 8), encoders are passive telemetry only.
+        // In sensorless modes (mode == 8 or 9), encoders are passive telemetry only.
         if fault == 0
             && mode != 8
+            && mode != 9
             && mot_enc.telemetry().fault_flag
         {
             fault = 5;

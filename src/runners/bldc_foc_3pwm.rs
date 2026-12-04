@@ -451,14 +451,15 @@ fn apply_sensorless_output<D: BLDCDriver>(driver: &mut D, out: &SensorlessOutput
         ];
         let sec = (out.sector % 6) as usize;
         let row = TRAP_120[sec];
-        let center = driver.params().voltage_limit * 0.5;
+        let v_hi = out.uq.abs().clamp(0.0, driver.params().voltage_limit);
         let sa = if row[0] == 0 { PhaseState::PHASE_OFF } else { PhaseState::PHASE_ON };
         let sb = if row[1] == 0 { PhaseState::PHASE_OFF } else { PhaseState::PHASE_ON };
         let sc = if row[2] == 0 { PhaseState::PHASE_OFF } else { PhaseState::PHASE_ON };
         driver.set_phase_state(sa, sb, sc);
-        let ua = if row[0] == 0 { center } else { row[0] as f32 * out.uq + center };
-        let ub = if row[1] == 0 { center } else { row[1] as f32 * out.uq + center };
-        let uc = if row[2] == 0 { center } else { row[2] as f32 * out.uq + center };
+        // AM32-style 6-step: +1 phase = PWM(v_hi), -1 phase = 0V (low-side ON), 0 = Hi-Z.
+        let ua = if row[0] > 0 { v_hi } else { 0.0 };
+        let ub = if row[1] > 0 { v_hi } else { 0.0 };
+        let uc = if row[2] > 0 { v_hi } else { 0.0 };
         driver.set_pwm(ua, ub, uc);
     } else {
         driver.set_phase_state(
@@ -2497,50 +2498,62 @@ pub async fn run(_spawner: Spawner) {
         } else if armed && mode == 2 {
             // sweep mode already applied; no velocity loop
         } else if armed && mode == 8 {
-            // Sensorless BEMF + Sine Slow-Start (MT6701 remains active for passive telemetry).
-            bemf_adc.set_floating_phase(sensorless_ctrl.bemf().floating_phase());
-            let (phase_v, common_v) = match bemf_adc.poll_sample() {
-                Some(s) => (s.phase_v, s.common_v),
-                None => (0.0, 0.0),
-            };
-            let out = sensorless_ctrl.step(
-                now.as_micros(),
-                sensorless_target_elec_vel,
-                None,
-                phase_v,
-                common_v,
-            );
-            apply_sensorless_output(&mut driver, &out);
-            applied_voltage = out.uq.abs();
-            store_f32(&APPLIED_VOLTAGE_BITS, applied_voltage);
-            store_f32(&MOT_VEL_TARGET_BITS, sensorless_target_elec_vel / POLE_PAIRS);
-            if tick % 50 == 0 || matches!(out.state, SensorlessState::Fault(_)) {
-                let mt_elec_deg = normalize_angle((mot_pos - zero_angle) * POLE_PAIRS * sensor_dir)
-                    .to_degrees();
-                let est_elec_deg = normalize_angle(out.electrical_angle).to_degrees();
-                let state_tag = match out.state {
-                    SensorlessState::Idle => "IDLE",
-                    SensorlessState::Align => "ALIGN",
-                    SensorlessState::SineSlowStart => "SINE",
-                    SensorlessState::Handover => "HANDOVER",
-                    SensorlessState::BemfClosedLoop => "BEMF",
-                    SensorlessState::Fault(_) => "FAULT",
+            // AM32-rate 20 kHz (50 us) sensorless sub-loop: poll ADC1 BEMF and step
+            // SensorlessController 20x per 1 ms main tick so 6-step zero-crossing and
+            // 30° commutation scheduling have 50 us resolution (matching AM32).
+            for sub in 0..20u32 {
+                bemf_adc.set_floating_phase(sensorless_ctrl.bemf().floating_phase());
+                let (phase_v, common_v) = match bemf_adc.poll_sample() {
+                    Some(s) => (s.phase_v, s.common_v),
+                    None => (0.0, 0.0),
                 };
-                rprintln!(
-                    "[BEMF] st={} zc={} sec={} | est_el={}deg mt_el={}deg | mt_vel={}mrad/s | ph={}mV com={}mV | uq={}mV",
-                    state_tag,
-                    sensorless_ctrl.bemf().zc_count(),
-                    out.sector,
-                    est_elec_deg as i32,
-                    mt_elec_deg as i32,
-                    (mot_vel * 1000.0) as i32,
-                    (phase_v * 1000.0) as i32,
-                    (common_v * 1000.0) as i32,
-                    (out.uq * 1000.0) as i32,
+                let t_us = Instant::now().as_micros();
+                let out = sensorless_ctrl.step(
+                    t_us,
+                    sensorless_target_elec_vel,
+                    None,
+                    phase_v,
+                    common_v,
                 );
-            }
-            if matches!(out.state, SensorlessState::Fault(_)) {
-                fault = 5;
+                apply_sensorless_output(&mut driver, &out);
+                applied_voltage = out.uq.abs();
+                store_f32(&APPLIED_VOLTAGE_BITS, applied_voltage);
+                store_f32(&MOT_VEL_TARGET_BITS, sensorless_target_elec_vel / POLE_PAIRS);
+                if sub == 19 && tick % 50 == 0 || matches!(out.state, SensorlessState::Fault(_)) {
+                    let mt_elec_deg = normalize_angle((mot_pos - zero_angle) * POLE_PAIRS * sensor_dir)
+                        .to_degrees();
+                    let est_elec_deg = normalize_angle(out.electrical_angle).to_degrees();
+                    let state_tag = match out.state {
+                        SensorlessState::Idle => "IDLE",
+                        SensorlessState::Align => "ALIGN",
+                        SensorlessState::SineSlowStart => "SINE",
+                        SensorlessState::Handover => "HANDOVER",
+                        SensorlessState::BemfClosedLoop => "BEMF",
+                        SensorlessState::Fault(_) => "FAULT",
+                    };
+                    rprintln!(
+                        "[BEMF] st={} zc={} sec={} | est_el={}deg mt_el={}deg | mt_vel={}mrad/s | ph={}mV com={}mV | uq={}mV",
+                        state_tag,
+                        sensorless_ctrl.bemf().zc_count(),
+                        out.sector,
+                        est_elec_deg as i32,
+                        mt_elec_deg as i32,
+                        (mot_vel * 1000.0) as i32,
+                        (phase_v * 1000.0) as i32,
+                        (common_v * 1000.0) as i32,
+                        (out.uq * 1000.0) as i32,
+                    );
+                }
+                if matches!(out.state, SensorlessState::Fault(_)) {
+                    fault = 5;
+                    break;
+                }
+                if sub < 19 {
+                    let wait_until = t_us.saturating_add(50);
+                    while Instant::now().as_micros() < wait_until {
+                        core::hint::spin_loop();
+                    }
+                }
             }
         } else if !armed && applied_voltage != 0.0 {
             applied_voltage = 0.0;

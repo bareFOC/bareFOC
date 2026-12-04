@@ -34,9 +34,10 @@ use barefoc_core::traits::driver::DCDriver;
 use barefoc_core::traits::sensor::{
     Direction, Sensor, SensorBusControl, SensorConfig, SensorRuntimeConfig, SensorStatus,
 };
+use barefoc_core::traits::uid::HardwareUid;
 use barefoc_stm32::stm32h5::flash_storage::{KinematicsFlashConfig, MAX_FLASH_LUT_POINTS};
 use barefoc_stm32::stm32h5::H5FlashStorage;
-use barefoc_stm32::Stm32I2cBusControl;
+use barefoc_stm32::{Stm32I2cBusControl, Stm32Uid};
 use embassy_executor::Spawner;
 use embassy_stm32::adc::{Adc, SampleTime};
 use embassy_stm32::i2c::{Config as I2cConfig, I2c, Master};
@@ -47,17 +48,15 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 use rtt_target::{rprintln, DownChannel};
 
 use crate::bsp::{N_MOTORS, N_SENSORS};
-use crate::runners::commands::handle_unified_command;
 use crate::runners::board::{
-        build_dynamic_transmission, clamp_coupling_mask, derive_uid_node_id,
-        read_internal_temperature, read_soft_reset_mailbox, write_soft_reset_mailbox,
-        AssemblyDCMotor, DCMotorType, DcCurrentSense, DcSensor, EmbassyClock, MotorSensorType,
-        SharedServoState, SoftResetMailbox, Stm32AdcPin, ACTIVE_NODE_ID, BOOT_GUARD_CLEARED,
-        CLOCK, GLOBAL_ADC, GLOBAL_STORAGE, HOST_BUS_LAST_MS, HOST_BUS_SEEN, I3C2_BUS_HEALTHY,
-        I3C_TARGET_ALIVE, REQUEST_CANBOOT,
-        RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED, SHARED_CONTROL_TABLE, SHARED_DC, TMAG_DETECTED,
-        UID_BASE,
-    };
+    build_dynamic_transmission, clamp_coupling_mask, derive_uid_node_id, read_internal_temperature,
+    read_soft_reset_mailbox, write_soft_reset_mailbox, DCMotorType, DcCurrentSense, DcSensor,
+    EmbassyClock, MotorSensorType, SoftResetMailbox, Stm32AdcPin, ACTIVE_NODE_ID,
+    BOOT_GUARD_CLEARED, CLOCK, GLOBAL_ADC, GLOBAL_STORAGE, HOST_BUS_LAST_MS, HOST_BUS_SEEN,
+    I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE, RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED,
+    SHARED_CONTROL_TABLE, SHARED_DC, TMAG_DETECTED,
+};
+use crate::runners::commands::handle_unified_command;
 
 static mut SENSOR_I2C_BUS: core::mem::MaybeUninit<RefCell<I2c<'static, Blocking, Master>>> =
     core::mem::MaybeUninit::uninit();
@@ -186,7 +185,7 @@ fn load_boot_config(
     flash_peri: embassy_stm32::Peri<'static, embassy_stm32::peripherals::FLASH>,
     dynamic_node_id: u8,
     mailbox_valid: bool,
-) -> (u8, [SharedServoState; N_MOTORS]) {
+) -> (u8, [barefoc_core::kinematics::SharedServoState; N_MOTORS]) {
     let flash = embassy_stm32::flash::Flash::new_blocking(
         flash_peri,
         embassy_stm32::flash::Config::default(),
@@ -198,7 +197,10 @@ fn load_boot_config(
         boot_table.set_error_flag(error_flags::FLASH_CORRUPT);
     }
 
+    let stm32_uid = Stm32Uid::read();
     let mut uid = [0u8; 12];
+    uid.copy_from_slice(&stm32_uid.uid_bytes()[..12]);
+
     let sector15_first_word: u32;
     let icache_was_en = embassy_stm32::pac::ICACHE.cr().read().en();
     if icache_was_en {
@@ -206,13 +208,6 @@ fn load_boot_config(
         while embassy_stm32::pac::ICACHE.sr().read().busyf() {}
     }
     unsafe {
-        let uid_ptr = UID_BASE as *const u32;
-        let w0 = core::ptr::read_volatile(uid_ptr.add(0)).to_le_bytes();
-        let w1 = core::ptr::read_volatile(uid_ptr.add(1)).to_le_bytes();
-        let w2 = core::ptr::read_volatile(uid_ptr.add(2)).to_le_bytes();
-        uid[0..4].copy_from_slice(&w0);
-        uid[4..8].copy_from_slice(&w1);
-        uid[8..12].copy_from_slice(&w2);
         let sector15_ptr =
             (0x0800_0000u32 + barefoc_stm32::stm32h5::flash_storage::SECTOR_15_OFFSET) as *const u32;
         sector15_first_word = core::ptr::read_volatile(sector15_ptr);
@@ -245,7 +240,7 @@ fn load_boot_config(
     } else if (0x08..=0x77).contains(&boot_table.node_id()) {
         boot_table.node_id()
     } else {
-        let uid_id = derive_uid_node_id(&uid);
+        let uid_id = derive_uid_node_id(&stm32_uid);
         boot_table.set_node_id(uid_id);
         uid_id
     };
@@ -266,7 +261,9 @@ fn load_boot_config(
         }
     }
 
-    let mut initial_motors = [SharedServoState::new(); N_MOTORS];
+    let mut initial_motors = [barefoc_core::kinematics::SharedServoState::new_with_defaults(
+        crate::runners::board::shared_servo_defaults(),
+    ); N_MOTORS];
     let persisted_p_ang = boot_table.read_f32(REG_POS_P_GAIN);
     let persisted_v_p = boot_table.read_f32(REG_VEL_P_GAIN);
     let persisted_v_i = boot_table.read_f32(REG_VEL_I_GAIN);
@@ -353,7 +350,7 @@ fn init_board_and_motors(
     gd: crate::bsp::embassy_bsp::DcMotorDriverPeripherals,
     vbus_adc: crate::bsp::embassy_bsp::VbusAdcPeripherals,
     sbus: crate::bsp::embassy_bsp::SensorBusPeripherals,
-    initial_motors: &[SharedServoState; N_MOTORS],
+    initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
     boot_start: Instant,
 ) -> (
     &'static mut [DCMotorType; N_MOTORS],
@@ -381,23 +378,24 @@ fn init_board_and_motors(
 
     let ripropi_ohms = crate::bsp::DRIVER_SLOT_METAS[0].ripropi_ohms.unwrap_or(1000.0);
     let mut adc_pin_opts = adc_pins.map(|opt| opt);
-    let mut current_senses: [Option<DcCurrentSense>; N_MOTORS] = core::array::from_fn(|i| {
-        let cs = if let Some(pin) = adc_pin_opts[i].take() {
-            let mut mirror = CurrentMirrorSense::new(
-                Stm32AdcPin::new(pin, SampleTime::Cycles65),
-                200.0,
-                ripropi_ohms,
-                3.3,
-                12,
-            );
-            crate::hal::watchdog_feed();
-            mirror.calibrate_offsets_rounds(&CLOCK, 200);
-            DcCurrentSense::Mirror(mirror)
-        } else {
-            DcCurrentSense::Dummy(DummyCurrentSense::new())
-        };
-        Some(cs)
-    });
+    let mut current_senses: [Option<DcCurrentSense<Stm32AdcPin, EmbassyClock>>; N_MOTORS] =
+        core::array::from_fn(|i| {
+            let cs = if let Some(pin) = adc_pin_opts[i].take() {
+                let mut mirror = CurrentMirrorSense::new(
+                    Stm32AdcPin::new(pin, SampleTime::Cycles65),
+                    200.0,
+                    ripropi_ohms,
+                    3.3,
+                    12,
+                );
+                crate::hal::watchdog_feed();
+                mirror.calibrate_offsets_rounds(&CLOCK, 200);
+                DcCurrentSense::Mirror(mirror)
+            } else {
+                DcCurrentSense::Dummy(DummyCurrentSense::new())
+            };
+            Some(cs)
+        });
 
     // Deterministic Sensor Bus Initialization (no boot-time auto-assignment)
     let desired_hz = initial_motors[0].sensor_bus_freq_hz;
@@ -1160,11 +1158,9 @@ async fn motor_task(
                 };
                 let step_res = {
                     let (m1, m2) = split_pair_mut(motors, ia, ib);
-                    let mut w1 = AssemblyDCMotor(m1);
-                    let mut w2 = AssemblyDCMotor(m2);
                     calib2d.step_perimeter_sweep(
-                        &mut w1,
-                        &mut w2,
+                        m1,
+                        m2,
                         cur_j,
                         &CLOCK,
                         calib2d_use_joint_sensor,
@@ -1228,7 +1224,7 @@ async fn motor_task(
                 }
             }
         } else {
-            let mut wrapped: [AssemblyDCMotor<'_>; N_MOTORS] = motors.each_mut().map(AssemblyDCMotor);
+            let mut wrapped: [&mut DCMotorType; N_MOTORS] = motors.each_mut();
             let mut any_1dof_calib = false;
             for i in 0..N_MOTORS {
                 if calibrators[i].is_discovering_limits() {
@@ -1237,9 +1233,9 @@ async fn motor_task(
                         Ok(None) => {}
                         Ok(Some((min_p, max_p))) => {
                             if let Some(saved) = calib1d_saved_mode[i].take() {
-                                restore_calib_motor(wrapped[i].0, i, saved, motor_states[i].current_limit);
+                                restore_calib_motor(&mut *wrapped[i], i, saved, motor_states[i].current_limit);
                             } else {
-                                wrapped[i].0.disable();
+                                wrapped[i].disable();
                                 SHARED_DC.lock(|dc| dc.borrow_mut().motors[i].enabled = false);
                             }
                             SHARED_DC.lock(|dc| {
@@ -1257,9 +1253,9 @@ async fn motor_task(
                         }
                         Err(_) => {
                             if let Some(saved) = calib1d_saved_mode[i].take() {
-                                restore_calib_motor(wrapped[i].0, i, saved, motor_states[i].current_limit);
+                                restore_calib_motor(&mut *wrapped[i], i, saved, motor_states[i].current_limit);
                             } else {
-                                wrapped[i].0.disable();
+                                wrapped[i].disable();
                                 SHARED_DC.lock(|dc| dc.borrow_mut().motors[i].enabled = false);
                             }
                             RW_SYNC_NEEDED.store(true, Ordering::Release);
@@ -1270,7 +1266,7 @@ async fn motor_task(
             if assembly.coupling_mask() == 0 || any_1dof_calib {
                 for i in 0..N_MOTORS {
                     if !calibrators[i].is_discovering_limits() {
-                        wrapped[i].move_motor(clamped_targets[i], &CLOCK);
+                        MotorControl::move_motor(&mut *wrapped[i], clamped_targets[i], &CLOCK);
                     }
                 }
             } else {
@@ -1280,10 +1276,10 @@ async fn motor_task(
 
         #[cfg(not(kinematics_2dof))]
         {
-            let mut wrapped: [AssemblyDCMotor<'_>; N_MOTORS] = motors.each_mut().map(AssemblyDCMotor);
+            let mut wrapped: [&mut DCMotorType; N_MOTORS] = motors.each_mut();
             if assembly.coupling_mask() == 0 {
                 for i in 0..N_MOTORS {
-                    wrapped[i].move_motor(clamped_targets[i], &CLOCK);
+                    MotorControl::move_motor(&mut *wrapped[i], clamped_targets[i], &CLOCK);
                 }
             } else {
                 assembly.step_motors(&mut wrapped, &CLOCK);
@@ -1479,7 +1475,7 @@ async fn motor_task(
                 }
                 let active_node_id = table.node_id();
                 let mb = SoftResetMailbox::new(active_node_id, 1);
-                unsafe { write_soft_reset_mailbox(&mb) };
+                write_soft_reset_mailbox(&mb);
                 crate::hal::watchdog_clear_boot_guard();
                 barefoc_stm32::bootloader::enter_bareboot(
                     barefoc_stm32::bootloader::default_target(),

@@ -1,123 +1,21 @@
 //! Per-channel motor abstraction for the hybrid multi-topology runner.
 //!
 //! Every [motor_driver <name>] slot from barefoc.toml is mapped onto one
-//! MotorChannel variant. The variant set is selected additively by the
+//! [`MotorChannel`] variant. The variant set is selected additively by the
 //! #[cfg(has_dc)] / #[cfg(has_bldc_3pwm)] / #[cfg(has_bldc_6pwm)]
 //! / #[cfg(has_stepper)] capability flags emitted by barefoc-build
 //! (see bare-bsp/src/codegen.rs, emit_per_slot_bindings).
 //!
+//! The channel type itself lives in `barefoc_core::kinematics`; this module
+//! keeps the board constructors and re-exports the library type.
+//!
 //! Upstream reference: source/Arduino-FOC/src/common/base_classes/FOCMotor.cpp
 //! and source/Arduino-FOC/src/BLDCMotor.cpp.
 
-use barefoc_core::common::time::Clock;
-use barefoc_core::kinematics::MotorControl;
+#[allow(unused_imports)]
+pub use barefoc_core::kinematics::MotorChannel;
+#[allow(unused_imports)]
 pub use barefoc_core::sensors::SharedSpiDevice;
-
-use crate::hal::EmbassyClock;
-
-/// One motor channel backed by a concrete topology driver.
-///
-/// D is the DC motor type (() when the board has no DC slot) and F the
-/// FOC motor type (() when the board has no BLDC/stepper slot).
-pub enum MotorChannel<D = (), F = ()> {
-    /// DC / H-bridge channel (1 kHz supervisor tier).
-    Dc(D),
-    /// BLDC 3-PWM / 6-PWM (or stepper) channel (high-rate FOC tier).
-    Foc(F),
-}
-
-impl<C: Clock, D: MotorControl<C>, F: MotorControl<C>> MotorControl<C> for MotorChannel<D, F> {
-    fn shaft_angle(&self) -> f32 {
-        match self {
-            Self::Dc(m) => m.shaft_angle(),
-            Self::Foc(m) => m.shaft_angle(),
-        }
-    }
-
-    fn shaft_velocity(&mut self) -> f32 {
-        match self {
-            Self::Dc(m) => m.shaft_velocity(),
-            Self::Foc(m) => m.shaft_velocity(),
-        }
-    }
-
-    fn velocity_limit(&self) -> f32 {
-        match self {
-            Self::Dc(m) => m.velocity_limit(),
-            Self::Foc(m) => m.velocity_limit(),
-        }
-    }
-
-    fn move_motor(&mut self, target: f32, clock: &C) {
-        match self {
-            Self::Dc(m) => m.move_motor(target, clock),
-            Self::Foc(m) => m.move_motor(target, clock),
-        }
-    }
-
-    fn loop_foc(&mut self, clock: &C) {
-        match self {
-            Self::Dc(m) => m.loop_foc(clock),
-            Self::Foc(m) => m.loop_foc(clock),
-        }
-    }
-}
-
-/// No-op channel used for the unused half of a single-topology MotorChannel.
-impl MotorControl<EmbassyClock> for () {
-    fn shaft_angle(&self) -> f32 {
-        0.0
-    }
-
-    fn shaft_velocity(&mut self) -> f32 {
-        0.0
-    }
-
-    fn velocity_limit(&self) -> f32 {
-        0.0
-    }
-
-    fn move_motor(&mut self, _target: f32, _clock: &EmbassyClock) {}
-
-    fn loop_foc(&mut self, _clock: &EmbassyClock) {}
-}
-
-/// DC channel adapter: exposes the core DC motor through MotorControl.
-#[cfg(all(has_foc, has_dc, mcu_stm32h503cb))]
-pub struct DcChannel(pub crate::runners::board::DCMotorType);
-
-#[cfg(all(has_foc, has_dc, mcu_stm32h503cb))]
-impl MotorControl<EmbassyClock> for DcChannel {
-    fn shaft_angle(&self) -> f32 {
-        self.0.shaft_angle()
-    }
-
-    fn shaft_velocity(&mut self) -> f32 {
-        self.0.shaft_velocity()
-    }
-
-    fn velocity_limit(&self) -> f32 {
-        self.0.velocity_limit
-    }
-
-    fn move_motor(&mut self, target: f32, _clock: &EmbassyClock) {
-        let sign = if self.0.voltage.q < -0.01 {
-            -1.0
-        } else if self.0.voltage.q > 0.01 {
-            1.0
-        } else if target < 0.0 {
-            -1.0
-        } else {
-            1.0
-        };
-        if let Some(cs) = self.0.current_sense_mut() {
-            cs.set_sign(sign);
-        }
-        self.0.move_motor(target);
-    }
-
-    fn loop_foc(&mut self, _clock: &EmbassyClock) {}
-}
 
 /// BLDC 3-PWM constructor with the MT6701 encoder on a shared SPI bus.
 ///

@@ -118,6 +118,7 @@ dependencies = [
  "libm",
  "mt6xxx-rs",
  "nb 1.1.0",
+ "tmag-rs",
 ]
 
 [[package]]

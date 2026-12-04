@@ -1,16 +1,14 @@
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
-use barefoc_core::common::time::Clock;
 use barefoc_core::control_table::ControlTable;
-use barefoc_core::current_sense::current_mirror::CurrentMirrorSense;
+pub use barefoc_core::current_sense::dc::DcCurrentSense;
 use barefoc_core::kinematics::{
     CoupledDifferential, DynamicTransmission, EccentricCam, FourBarBranch, FourBarLinkage,
-    LinearGear, LutTransmission, MotorControl,
+    LinearGear, LutTransmission,
 };
 use barefoc_core::motor::dc::DCMotor;
 use barefoc_core::traits::adc::AdcPin;
-use barefoc_core::traits::current_sense::CurrentSense;
 use barefoc_drivers::comms::registers::{RegisterError, RegisterId, RegisterValue};
 use barefoc_drivers::comms::RegisterBridge;
 use barefoc_stm32::stm32h5::flash_storage::{KinematicsFlashConfig, MAX_FLASH_LUT_POINTS};
@@ -74,22 +72,14 @@ pub(crate) fn parse_coupling_mask_arg(raw: &str) -> Option<u8> {
 // Soft-Reset Mailbox (0x2000_7FE0..0x2000_7FFF) & BareBoot Synchronization
 // ---------------------------------------------------------------------------
 
-pub const SOFT_RESET_MAILBOX_ADDR: usize = 0x2000_7FE0;
-pub const REQUEST_CANBOOT: u64 = 0x5984_E3FA_6CA1_589B;
-pub const REQUEST_APP: u64 = 0x4649_5348_4150_5031;
-pub const REQUEST_START_APP: u64 = 0x7B06_EC45_A9A8_243D;
-pub const UID_BASE: *const u8 = 0x08FF_F800 as *const u8;
-
+#[allow(unused_imports)]
 pub use barefoc_stm32::bootloader::{
-    crc32_ieee as calculate_crc32, read_soft_reset_mailbox, write_soft_reset_mailbox,
-    SoftResetMailbox,
+    crc32_ieee as calculate_crc32, derive_uid_node_id, read_soft_reset_mailbox,
+    write_soft_reset_mailbox, SoftResetMailbox, REQUEST_APP, REQUEST_BOOTLOADER, REQUEST_CANBOOT,
+    REQUEST_START_APP,
 };
-
-/// Derive an I2C/I3C node ID from a 12-byte MCU UID via IEEE 802.3 CRC32.
-pub fn derive_uid_node_id(uid: &[u8; 12]) -> u8 {
-    let crc = calculate_crc32(uid);
-    0x10 + (crc % 97) as u8
-}
+#[allow(unused_imports)]
+pub use barefoc_stm32::SOFT_RESET_MAILBOX_ADDR;
 
 // ---------------------------------------------------------------------------
 // System Clock (canonical definition lives in crate::hal)
@@ -174,19 +164,16 @@ impl core::ops::DerefMut for SharedServoState {
     }
 }
 
-impl SharedServoState {
-    pub const fn new() -> Self {
-        Self(barefoc_core::kinematics::SharedServoState::new_with_defaults(
-            barefoc_core::kinematics::SharedServoDefaults {
-                pid_angle_p: crate::bsp::RUNTIME_DEFAULTS.pid_angle_p,
-                pid_velocity_p: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_p,
-                pid_velocity_i: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_i,
-                pid_velocity_d: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_d,
-                voltage_limit: crate::bsp::DEFAULT_VOLTAGE_LIMIT,
-                current_limit: crate::bsp::DEFAULT_CURRENT_LIMIT,
-                velocity_limit: crate::bsp::DEFAULT_VELOCITY_LIMIT,
-            },
-        ))
+/// Board runtime defaults for the generic servo state.
+pub const fn shared_servo_defaults() -> barefoc_core::kinematics::SharedServoDefaults {
+    barefoc_core::kinematics::SharedServoDefaults {
+        pid_angle_p: crate::bsp::RUNTIME_DEFAULTS.pid_angle_p,
+        pid_velocity_p: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_p,
+        pid_velocity_i: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_i,
+        pid_velocity_d: crate::bsp::RUNTIME_DEFAULTS.pid_velocity_d,
+        voltage_limit: crate::bsp::DEFAULT_VOLTAGE_LIMIT,
+        current_limit: crate::bsp::DEFAULT_CURRENT_LIMIT,
+        velocity_limit: crate::bsp::DEFAULT_VELOCITY_LIMIT,
     }
 }
 
@@ -537,62 +524,31 @@ impl RegisterBridge for SharedServoState {
 // ---------------------------------------------------------------------------
 // Generic N-Channel DC Runner Shared State
 // ---------------------------------------------------------------------------
-#[derive(Clone, Copy)]
-pub struct DcRunnerState<const N: usize, const S: usize> {
-    pub motors: [SharedServoState; N],
-    pub coupling_mask: u8,
-    pub sensor_map: [u8; N],
-    pub joint_names: [&'static str; N],
-    pub kin: KinematicsFlashConfig,
-    pub boundary_ray_index: u8,
-    pub calib_2d_progress: u8,
-    pub lut_point_index: u16,
-    pub joint_targets: [f32; N],
-    pub joint_angles: [f32; N],
-    pub joint_velocities: [f32; N],
-    pub selected_motor: u8,
-    pub sensor_proxy: barefoc_core::SensorProxyRequest,
-    pub sensor_proxy_status: u8,
-}
+/// Canonical runner state stored under [`SHARED_DC`]; the board only adds the
+/// [`SharedServoState`] newtype at the register-bridge boundary.
+pub type DcRunnerState<const N: usize, const S: usize> =
+    barefoc_core::kinematics::DcRunnerState<N, S, KinematicsFlashConfig>;
 
-impl<const N: usize, const S: usize> DcRunnerState<N, S> {
-    pub const fn new() -> Self {
-        let mut sensor_map = [0u8; N];
-        let mut i = 0;
-        while i < N && i < 4 {
-            sensor_map[i] = crate::bsp::KINEMATICS_SENSOR_MAP[i];
-            i += 1;
-        }
-        let mut joint_names = [""; N];
-        let mut j = 0;
-        while j < N && j < N_JOINTS {
-            joint_names[j] = crate::bsp::KINEMATICS_JOINTS[j].name;
-            j += 1;
-        }
-        Self {
-            motors: [SharedServoState::new(); N],
-            coupling_mask: clamp_coupling_mask(crate::bsp::KINEMATICS_COUPLING_MASK),
-            sensor_map,
-            joint_names,
-            kin: KinematicsFlashConfig::default_const(),
-            boundary_ray_index: 0,
-            calib_2d_progress: 0,
-            lut_point_index: 0,
-            joint_targets: [0.0; N],
-            joint_angles: [0.0; N],
-            joint_velocities: [0.0; N],
-            selected_motor: 0,
-            sensor_proxy: barefoc_core::SensorProxyRequest {
-                bus: 0,
-                target: 0,
-                tx_len: 0,
-                rx_len: 0,
-                cmd: 0,
-                data: [0; barefoc_core::SENSOR_PROXY_MAX_LEN],
-            },
-            sensor_proxy_status: barefoc_core::SENSOR_PROXY_STATUS_OK,
-        }
+pub const fn new_dc_runner_state() -> DcRunnerState<N_MOTORS, N_SENSORS> {
+    let mut sensor_map = [0u8; N_MOTORS];
+    let mut i = 0;
+    while i < N_MOTORS && i < 4 {
+        sensor_map[i] = crate::bsp::KINEMATICS_SENSOR_MAP[i];
+        i += 1;
     }
+    let mut joint_names = [""; N_MOTORS];
+    let mut j = 0;
+    while j < N_MOTORS && j < N_JOINTS {
+        joint_names[j] = crate::bsp::KINEMATICS_JOINTS[j].name;
+        j += 1;
+    }
+    barefoc_core::kinematics::DcRunnerState::new_with_config(
+        shared_servo_defaults(),
+        clamp_coupling_mask(crate::bsp::KINEMATICS_COUPLING_MASK),
+        sensor_map,
+        joint_names,
+        KinematicsFlashConfig::default_const(),
+    )
 }
 
 pub fn build_dynamic_transmission(
@@ -615,7 +571,7 @@ pub fn build_dynamic_transmission(
 }
 
 pub static SHARED_DC: Mutex<CriticalSectionRawMutex, RefCell<DcRunnerState<N_MOTORS, N_SENSORS>>> =
-    Mutex::new(RefCell::new(DcRunnerState::new()));
+    Mutex::new(RefCell::new(new_dc_runner_state()));
 
 // ---------------------------------------------------------------------------
 // Unified Sensor & Current-Sense Enums
@@ -626,104 +582,14 @@ pub type DcSensor<I2C> =
     crate::runners::sensor::UniversalSensor<I2C, crate::runners::sensor::NoSpi, EmbassyClock>;
 
 #[cfg(has_dc)]
-pub enum DcCurrentSense {
-    Mirror(CurrentMirrorSense<Stm32AdcPin, EmbassyClock>),
-    Dummy(barefoc_core::motor::dc::DummyCurrentSense),
-}
-
-#[cfg(has_dc)]
-impl DcCurrentSense {
-    pub fn has_current_sense(&self) -> bool {
-        !matches!(self, Self::Dummy(_))
-    }
-
-    pub fn set_sign(&mut self, sign: f32) {
-        if let Self::Mirror(cs) = self {
-            cs.set_sign(sign);
-        }
-    }
-
-    pub fn get_current_magnitude(&mut self) -> f32 {
-        match self {
-            Self::Mirror(cs) => cs.get_current_magnitude(),
-            Self::Dummy(_) => 0.0,
-        }
-    }
-}
-
-#[cfg(has_dc)]
-impl CurrentSense for DcCurrentSense {
-    type Error = ();
-
-    fn base(&self) -> &barefoc_core::traits::current_sense::CurrentSenseBase {
-        match self {
-            Self::Mirror(cs) => cs.base(),
-            Self::Dummy(cs) => cs.base(),
-        }
-    }
-
-    fn base_mut(&mut self) -> &mut barefoc_core::traits::current_sense::CurrentSenseBase {
-        match self {
-            Self::Mirror(cs) => cs.base_mut(),
-            Self::Dummy(cs) => cs.base_mut(),
-        }
-    }
-
-    fn init(&mut self) -> Result<(), Self::Error> {
-        match self {
-            Self::Mirror(cs) => cs.init().map_err(|_| ()),
-            Self::Dummy(cs) => cs.init().map_err(|_| ()),
-        }
-    }
-
-    fn get_phase_currents(&mut self) -> barefoc_core::math::PhaseCurrent {
-        match self {
-            Self::Mirror(cs) => cs.get_phase_currents(),
-            Self::Dummy(cs) => cs.get_phase_currents(),
-        }
-    }
-}
-
-#[cfg(has_dc)]
 pub type SharedSensorI2c = crate::hal::SharedI2cDevice<'static, I2c<'static, Blocking, Master>>;
 #[cfg(has_dc)]
 pub type MotorSensorType = DcSensor<SharedSensorI2c>;
 #[cfg(has_dc)]
-pub type DCMotorType =
-    DCMotor<'static, MotorSensorType, DcChannelDriver, DcCurrentSense, EmbassyClock>;
-
-#[cfg(has_dc)]
-pub struct AssemblyDCMotor<'a>(pub &'a mut DCMotorType);
-
-#[cfg(has_dc)]
-impl<'a> MotorControl<EmbassyClock> for AssemblyDCMotor<'a> {
-    fn shaft_angle(&self) -> f32 {
-        self.0.shaft_angle()
-    }
-
-    fn shaft_velocity(&mut self) -> f32 {
-        self.0.shaft_velocity()
-    }
-
-    fn velocity_limit(&self) -> f32 {
-        self.0.velocity_limit
-    }
-
-    fn move_motor(&mut self, target: f32, _clock: &EmbassyClock) {
-        let sign = if self.0.voltage.q < -0.01 {
-            -1.0
-        } else if self.0.voltage.q > 0.01 {
-            1.0
-        } else if target < 0.0 {
-            -1.0
-        } else {
-            1.0
-        };
-        if let Some(cs) = self.0.current_sense_mut() {
-            cs.set_sign(sign);
-        }
-        self.0.move_motor(target);
-    }
-
-    fn loop_foc(&mut self, _clock: &EmbassyClock) {}
-}
+pub type DCMotorType = DCMotor<
+    'static,
+    MotorSensorType,
+    DcChannelDriver,
+    DcCurrentSense<Stm32AdcPin, EmbassyClock>,
+    EmbassyClock,
+>;

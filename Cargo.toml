@@ -29,7 +29,7 @@ panic-halt = { version = "0.2", optional = true }
 heapless = "0.8"
 
 barefoc-core = { path = "../barefoc-core", default-features = false, features = ["kinematics", "boot"] }
-barefoc-drivers = { path = "../barefoc-drivers/barefoc-drivers", default-features = false, features = ["encoders", "kinematics"] }
+barefoc-drivers = { path = "../barefoc-drivers/barefoc-drivers", default-features = false, features = ["encoders", "kinematics", "universal-sensor"] }
 barefoc-commander = { path = "../barefoc-comms/barefoc-commander", default-features = false, features = ["barefoc", "embedded-io"] }
 barefoc-multibus = { path = "../barefoc-comms/barefoc-multibus", default-features = false, features = ["simplefoc-profile"] }
 barefoc-rtt = { path = "../barefoc-comms/barefoc-rtt", default-features = false, features = ["rtt-target"] }

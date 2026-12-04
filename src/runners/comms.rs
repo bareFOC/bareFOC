@@ -30,9 +30,8 @@ use rtt_target::rprintln;
 use super::board::{
     clamp_coupling_mask, write_soft_reset_mailbox, SharedServoState, SoftResetMailbox,
     ACTIVE_NODE_ID, HOST_BUS_LAST_MS, HOST_BUS_SEEN, I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE,
-    REQUEST_CANBOOT, RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED, SCAN_RESULTS_DIRTY,
-    SCAN_SENSORS_REQUESTED, SENSOR_PROXY_REQUESTED, SENSOR_PROXY_RESULT_DIRTY,
-    SHARED_CONTROL_TABLE, SHARED_DC,
+    RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED, SCAN_RESULTS_DIRTY, SCAN_SENSORS_REQUESTED,
+    SENSOR_PROXY_REQUESTED, SENSOR_PROXY_RESULT_DIRTY, SHARED_CONTROL_TABLE, SHARED_DC,
 };
 use crate::bsp::N_MOTORS;
 
@@ -271,30 +270,7 @@ fn latch_write_phase_to_shared_dc(map: &mut TargetMap) {
         let mut s = s.borrow_mut();
         s.selected_motor = sel;
         for i in 0..N_MOTORS {
-            s.motors[i].target = motors[i].target;
-            s.motors[i].enabled = motors[i].enabled;
-            s.motors[i].controller_mode = motors[i].controller_mode;
-            s.motors[i].p_angle = motors[i].p_angle;
-            s.motors[i].pid_vel_p = motors[i].pid_vel_p;
-            s.motors[i].pid_vel_i = motors[i].pid_vel_i;
-            s.motors[i].pid_vel_d = motors[i].pid_vel_d;
-            s.motors[i].voltage_limit = motors[i].voltage_limit;
-            s.motors[i].current_limit = motors[i].current_limit;
-            s.motors[i].velocity_limit = motors[i].velocity_limit;
-            s.motors[i].min_position_limit = motors[i].min_position_limit;
-            s.motors[i].max_position_limit = motors[i].max_position_limit;
-            s.motors[i].stall_timeout_ms = motors[i].stall_timeout_ms;
-            s.motors[i].calib_cmd = motors[i].calib_cmd;
-            s.motors[i].sensor_bus_freq_hz = motors[i].sensor_bus_freq_hz;
-            s.motors[i].sensor_range = motors[i].sensor_range;
-            s.motors[i].sensor_averaging = motors[i].sensor_averaging;
-            s.motors[i].sensor_crc_enable = motors[i].sensor_crc_enable;
-            s.motors[i].sensor_tempco = motors[i].sensor_tempco;
-            s.motors[i].sensor_read_mode = motors[i].sensor_read_mode;
-            s.motors[i].sensor_gain_channel = motors[i].sensor_gain_channel;
-            s.motors[i].sensor_gain = motors[i].sensor_gain;
-            s.motors[i].sensor_offset_1 = motors[i].sensor_offset_1;
-            s.motors[i].sensor_offset_2 = motors[i].sensor_offset_2;
+            s.motors[i].copy_rw_from(&motors[i].0);
         }
     });
 }
@@ -310,7 +286,7 @@ fn sync_telemetry_into_target(map: &mut TargetMap) {
     });
     let _ = map.handler().set_selected(selected);
     for i in 0..N_MOTORS {
-        map.handler().motors[i] = dc_motors[i];
+        map.handler().motors[i] = SharedServoState(dc_motors[i]);
     }
     if RW_SYNC_NEEDED.swap(false, Ordering::AcqRel) {
         sync_rw_from_bridge_multi(map);
@@ -364,9 +340,11 @@ fn sync_telemetry_into_target(map: &mut TargetMap) {
 
 #[inline(never)]
 pub fn build_multibus_map(
-    initial_motors: &[SharedServoState; N_MOTORS],
+    initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
 ) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192> {
-    let mut multibus_map = multi_motor_profile(*initial_motors);
+    let bridge_motors: [SharedServoState; N_MOTORS] =
+        core::array::from_fn(|i| SharedServoState(initial_motors[i]));
+    let mut multibus_map = multi_motor_profile(bridge_motors);
 
     let _ = register_save_config_hook(&mut multibus_map, multibus_save_config_hook);
     let _ = register_coupling_mask_hook(&mut multibus_map, coupling_mask_hook);
@@ -419,7 +397,10 @@ pub fn build_multibus_map(
 
 #[cfg(bus_i3c)]
 #[inline(never)]
-pub fn init_i3c_target(target_node_id: u8, initial_motors: [SharedServoState; N_MOTORS]) {
+pub fn init_i3c_target(
+    target_node_id: u8,
+    initial_motors: [barefoc_core::kinematics::SharedServoState; N_MOTORS],
+) {
     let server = RegServer::new(build_multibus_map(&initial_motors));
     let mut target =
         Stm32I3cTarget::new(target_node_id, server).expect("I3C2 Target binding failed");
@@ -553,7 +534,7 @@ fn reset_i2c2(full_rcc_reset: bool) {
 pub fn init_i2c_target(
     target_node_id: u8,
     i2c: embassy_stm32::i2c::I2c<'static, embassy_stm32::mode::Blocking, embassy_stm32::i2c::Master>,
-    initial_motors: [SharedServoState; N_MOTORS],
+    initial_motors: [barefoc_core::kinematics::SharedServoState; N_MOTORS],
 ) {
     let server = RegServer::new(build_multibus_map(&initial_motors));
     let Ok(mut target) = Stm32I2cTarget::new(i2c, target_node_id, server) else {

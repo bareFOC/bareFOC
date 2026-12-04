@@ -1136,10 +1136,10 @@ pub async fn run(_spawner: Spawner) {
         let _ = map.set(0x14, &vel_max.to_le_bytes());
         let _ = map.set(0x02, &[6u8]);
     }
-    demo_active = true;
-    demo_state = 1;
-    demo_wait = 1.0;
-    rprintln!("[DEMO] auto-start: output shaft +/-45deg, V={} L={}", voltage_limit, vel_max);
+    demo_active = false;
+    demo_state = 0;
+    demo_wait = 0.0;
+    rprintln!("[DEMO] auto-start disabled; waiting for RTT commands (B<rad/s> for sensorless)");
 
     // Prime the motor position so the first velocity estimate is not a spike.
     // The first delta is suppressed by the `tick > 1` guard in the loop, so a
@@ -1827,6 +1827,14 @@ pub async fn run(_spawner: Spawner) {
                                 bemf_adc_initialized = true;
                             }
                             sensorless_cfg.voltage_limit = voltage_limit;
+                            sensorless_cfg.align_voltage = (voltage_limit * 0.6).min(2.5);
+                            sensorless_cfg.align_time_us = 300_000;
+                            sensorless_cfg.start_voltage_vf = (voltage_limit * 0.7).min(2.5);
+                            sensorless_cfg.min_elec_velocity_rad_s = 5.0;
+                            sensorless_cfg.ramp_accel_elec_rad_s2 = 120.0;
+                            sensorless_cfg.changeover_elec_velocity_rad_s = 200.0;
+                            sensorless_cfg.bemf.bemf_timeout_us = 25_000;
+                            sensorless_cfg.bemf.max_blind_retries = 12;
                             sensorless_ctrl = SensorlessController::new(sensorless_cfg);
                             sensorless_target_elec_vel = vel_mech * POLE_PAIRS;
                             mode = 8;
@@ -1835,6 +1843,7 @@ pub async fn run(_spawner: Spawner) {
                             driver.enable();
                             RUN_STATE.store(1, Ordering::Relaxed);
                             FAULT_CODE.store(0, Ordering::Relaxed);
+                            table_set!(0x02, &[8u8]);
                             creply!(
                                 "[CMD] sensorless BEMF target={}mrad/s",
                                 (vel_mech * 1000.0) as i32
@@ -2505,6 +2514,31 @@ pub async fn run(_spawner: Spawner) {
             applied_voltage = out.uq.abs();
             store_f32(&APPLIED_VOLTAGE_BITS, applied_voltage);
             store_f32(&MOT_VEL_TARGET_BITS, sensorless_target_elec_vel / POLE_PAIRS);
+            if tick % 50 == 0 || matches!(out.state, SensorlessState::Fault(_)) {
+                let mt_elec_deg = normalize_angle((mot_pos - zero_angle) * POLE_PAIRS * sensor_dir)
+                    .to_degrees();
+                let est_elec_deg = normalize_angle(out.electrical_angle).to_degrees();
+                let state_tag = match out.state {
+                    SensorlessState::Idle => "IDLE",
+                    SensorlessState::Align => "ALIGN",
+                    SensorlessState::SineSlowStart => "SINE",
+                    SensorlessState::Handover => "HANDOVER",
+                    SensorlessState::BemfClosedLoop => "BEMF",
+                    SensorlessState::Fault(_) => "FAULT",
+                };
+                rprintln!(
+                    "[BEMF] st={} zc={} sec={} | est_el={}deg mt_el={}deg | mt_vel={}mrad/s | ph={}mV com={}mV | uq={}mV",
+                    state_tag,
+                    sensorless_ctrl.bemf().zc_count(),
+                    out.sector,
+                    est_elec_deg as i32,
+                    mt_elec_deg as i32,
+                    (mot_vel * 1000.0) as i32,
+                    (phase_v * 1000.0) as i32,
+                    (common_v * 1000.0) as i32,
+                    (out.uq * 1000.0) as i32,
+                );
+            }
             if matches!(out.state, SensorlessState::Fault(_)) {
                 fault = 5;
             }
@@ -2514,8 +2548,10 @@ pub async fn run(_spawner: Spawner) {
         }
 
         // ---- Sensor cutoff / CRC fault & unified safety disarm ------------
+        // In sensorless mode (mode == 8), encoders are passive telemetry only.
         if fault == 0
-            && (mot_enc.telemetry().fault_flag || act.output_sensor.telemetry().fault_flag)
+            && mode != 8
+            && mot_enc.telemetry().fault_flag
         {
             fault = 5;
             FAULT_CODE.store(5, Ordering::Relaxed);

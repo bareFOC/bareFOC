@@ -392,7 +392,7 @@ fn init_board_and_motors(
                 3.3,
                 12,
             );
-            barefoc_stm32::feed_iwdg();
+            crate::hal::watchdog_feed();
             mirror.calibrate_offsets_rounds(&CLOCK, 200);
             DcCurrentSense::Mirror(mirror)
         } else {
@@ -647,7 +647,7 @@ async fn motor_task(
     loop {
         ticker.next().await;
         if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
-            barefoc_stm32::feed_iwdg();
+            crate::hal::watchdog_feed();
         }
         loop_count = loop_count.wrapping_add(1);
 
@@ -655,7 +655,7 @@ async fn motor_task(
             && (I3C_TARGET_ALIVE.load(Ordering::Relaxed) || !cfg!(bus_i3c))
             && I3C2_BUS_HEALTHY.load(Ordering::Relaxed)
         {
-            barefoc_stm32::clear_boot_loop_guard();
+            crate::hal::watchdog_clear_boot_guard();
             BOOT_GUARD_CLEARED.store(true, Ordering::Relaxed);
         }
 
@@ -1482,7 +1482,7 @@ async fn motor_task(
                 let active_node_id = table.node_id();
                 let mb = SoftResetMailbox::new(REQUEST_CANBOOT, active_node_id, 1);
                 unsafe { write_soft_reset_mailbox(&mb) };
-                barefoc_stm32::clear_boot_loop_guard();
+                crate::hal::watchdog_clear_boot_guard();
                 barefoc_stm32::bootloader::enter_bareboot(
                     barefoc_stm32::bootloader::default_target(),
                 );
@@ -1645,8 +1645,7 @@ pub async fn run(_spawner: Spawner) {
             // so ENTDAA assigns our address cleanly without colliding on the shared bus.
             0
         };
-        barefoc_stm32::set_active_dynamic_node_id(target_node_id);
-        barefoc_stm32::set_active_bus_type(1);
+        crate::hal::bootloader_set_active_bus(1, target_node_id);
         comms::init_i3c_target(target_node_id, initial_motors);
         unsafe {
             (&*(&raw const comms::TARGET_STORE).cast::<comms::TargetType>()).unmask_irqs();
@@ -1672,9 +1671,8 @@ pub async fn run(_spawner: Spawner) {
         // or brownout there is no mailbox, but `active_node_id` was already
         // resolved from NVM FlashStorage (Tier 2) / UID fallback (Tier 3), so
         // the target ACKs at its provisioned address without ENTDAA/DAVAL=0.
-        barefoc_stm32::set_active_dynamic_node_id(active_node_id);
         // bareboot_protocol::SoftResetMailbox::BUS_TYPE_I2C == 0.
-        barefoc_stm32::set_active_bus_type(0);
+        crate::hal::bootloader_set_active_bus(0, active_node_id);
         comms::init_i2c_target(active_node_id, host_i2c, initial_motors);
         unsafe {
             interrupt::I2C2_EV.set_priority(Priority::P1);

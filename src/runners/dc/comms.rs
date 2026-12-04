@@ -60,7 +60,7 @@ fn bootloader_write_hook(frame: &[u8]) {
         };
         let mb = SoftResetMailbox::new(REQUEST_CANBOOT, active_node_id, 1);
         unsafe { write_soft_reset_mailbox(&mb) };
-        barefoc_stm32::clear_boot_loop_guard();
+        crate::hal::watchdog_clear_boot_guard();
         barefoc_stm32::bootloader::enter_bareboot(barefoc_stm32::bootloader::default_target());
     } else if (frame.len() >= 2
         && u16::from(frame[0]) == REG_SAVE_CONFIG_MULTIBUS
@@ -473,7 +473,7 @@ pub async fn i3c_target_task() {
 
     loop {
         if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
-            barefoc_stm32::feed_iwdg();
+            crate::hal::watchdog_feed();
         }
         let now = Instant::now();
         if now.checked_duration_since(last_sda_check).map(|d| d.as_millis()).unwrap_or(0) >= 1 {
@@ -655,7 +655,7 @@ pub async fn i2c_target_task() {
     let mut sda_low_ms: u32 = 0;
     loop {
         if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
-            barefoc_stm32::feed_iwdg();
+            crate::hal::watchdog_feed();
         }
         let sda_low =
             embassy_stm32::pac::GPIOB.idr().read().idr(4) == embassy_stm32::pac::gpio::vals::Idr::Low;

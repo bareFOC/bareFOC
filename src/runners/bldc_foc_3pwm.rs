@@ -90,7 +90,7 @@ use rtt_target::{rprintln, ChannelMode::NoBlockSkip};
 use barefoc_commander::LineProcessor;
 use barefoc_rtt::RttStream;
 
-use crate::hal::{iwdg_feed, iwdg_init};
+use crate::hal::{iwdg_init, watchdog_feed};
 
 use embassy_executor::Spawner;
 use embassy_stm32::flash::Flash;
@@ -988,8 +988,8 @@ pub async fn run(_spawner: Spawner) {
     let mut last_bemf_ph_v: f32 = 0.0;
     let mut last_bemf_com_v: f32 = 0.0;
 
-    // ---- Option B1 Active-Flux Ortega benchmark (mode 9, RTT `F<rad/s>`) ----
-    let low_side_adc = barefoc_stm32::Stm32LowSideFocAdc::new(
+    // ---- Option B1 Active-Flux Ortega benchmark (mode 9, RTT `E<rad/s>`) ----
+    let mut low_side_adc = barefoc_stm32::Stm32LowSideFocAdc::new(
         barefoc_stm32::LowSideFocConfig {
             csa_channels: [18, 19, 3], // PA4=INP18, PA5=INP19, PA6=INP3
             vbus_or_phx_channel: 0,    // PA0=INP0 (COMMON)
@@ -1000,11 +1000,25 @@ pub async fn run(_spawner: Spawner) {
         barefoc_stm32::SampleProfile::LowSideFoc,
     );
     let mut ortega_obs = barefoc_core::motor::ActiveFluxOrtegaObserver::new(
-        barefoc_core::motor::OrtegaConfig::default(),
+        barefoc_core::motor::OrtegaConfig {
+            r_eff_ohm: 0.76,   // 0.55 ohm 1104 winding + 0.21 ohm DRV8311H HS+LS
+            l_q_h: 18e-6,      // 1104 4300KV phase inductance
+            lambda_m_wb: 0.00022, // ~0.22 mWb for 4300KV 7PP
+            v_dead_v: 0.05,
+            gamma: 500_000.0,
+            dc_offset_gain: 5.0,
+            pll_kp: 250.0,
+            pll_ki: 10_000.0,
+            min_lock_elec_vel_rad_s: 40.0,
+        },
     );
     let mut ortega_target_elec_vel: f32 = 0.0;
     let mut ortega_ol_ea: f32 = 0.0;
     let mut ortega_ol_vel: f32 = 0.0;
+    let mut ortega_vel_integ: f32 = 0.0;
+    let mut ortega_iq_integ: f32 = 0.0;
+    let mut ortega_last_iab: (f32, f32) = (0.0, 0.0);
+    let mut ortega_last_vbus: f32 = SUPPLY_VOLTAGE;
 
     // ---- Controller state --------------------------------------------------
     let mut armed = false;
@@ -1214,7 +1228,7 @@ pub async fn run(_spawner: Spawner) {
     }
 
     loop {
-        iwdg_feed();
+        watchdog_feed();
         let now = Instant::now();
         let mut dt = (now - last).as_micros() as f32 * 1e-6;
         last = now;
@@ -1842,19 +1856,28 @@ pub async fn run(_spawner: Spawner) {
                     let end_idx = input_buf[1..input_len].iter().position(|&c| c == b'\r' || c == b'\n' || c == b' ');
                     if let Some(pos) = end_idx {
                         if let Some(vel_mech) = parse_deg_slice(&input_buf[1..1 + pos]) {
-                            low_side_adc.init();
-                            ortega_obs.reset(0.0, 0.0);
-                            ortega_target_elec_vel = vel_mech * POLE_PAIRS;
-                            ortega_ol_ea = 0.0;
-                            ortega_ol_vel = 0.0;
-                            mode = 9;
-                            armed = true;
-                            fault = 0;
-                            driver.enable();
-                            RUN_STATE.store(1, Ordering::Relaxed);
-                            FAULT_CODE.store(0, Ordering::Relaxed);
-                            table_set!(0x02, &[9u8]);
-                            creply!("[CMD] Option B1 Ortega target={}mrad/s", (vel_mech * 1000.0) as i32);
+                            if armed && mode == 9 {
+                                ortega_target_elec_vel = vel_mech * POLE_PAIRS;
+                                creply!("[CMD] Option B1 Ortega target={}mrad/s (live)", (vel_mech * 1000.0) as i32);
+                            } else {
+                                mode = 9;
+                                armed = true;
+                                fault = 0;
+                                driver.enable();
+                                driver.set_pwm(0.0, 0.0, 0.0);
+                                low_side_adc.init();
+                                low_side_adc.calibrate_zero_offsets(16);
+                                ortega_obs.reset(0.0, 0.0);
+                                ortega_target_elec_vel = vel_mech * POLE_PAIRS;
+                                ortega_ol_ea = 0.0;
+                                ortega_ol_vel = 0.0;
+                                ortega_vel_integ = 0.0;
+                                ortega_iq_integ = 0.0;
+                                RUN_STATE.store(1, Ordering::Relaxed);
+                                FAULT_CODE.store(0, Ordering::Relaxed);
+                                table_set!(0x02, &[9u8]);
+                                creply!("[CMD] Option B1 Ortega target={}mrad/s", (vel_mech * 1000.0) as i32);
+                            }
                         } else {
                             creply!("[CMD] usage: E<rad/s>  e.g. E40");
                         }
@@ -2136,10 +2159,8 @@ pub async fn run(_spawner: Spawner) {
         #[cfg(not(feature = "uart"))]
         {
         // ---- I2C control-table service (before motor step) -----------------
-        #[cfg(bus_i2c)]
-        let _ = i2c_target.service_once::<crate::bsp::embassy_bsp::HostBus>();
-        #[cfg(not(bus_i2c))]
-        let _ = i2c_target.service_once::<embassy_stm32::peripherals::I2C1>();
+        // Poll through the hardware-agnostic MultiBusTarget trait.
+        crate::hal::poll_host_bus(&mut i2c_target);
 
         // Handle command flags raised by register hooks.
         let (do_calib, do_zero, do_reboot_bl, do_reboot_sys, do_save, do_load, do_erase) = {
@@ -2750,53 +2771,89 @@ pub async fn run(_spawner: Spawner) {
                 }
             }
         } else if armed && mode == 9 {
-            // Option B1 Active-Flux Ortega benchmark (MT6701 is NEVER used for commutation;
-            // it is sampled passively for angle verification/debugging only).
-            let (i_ab, v_bus) = match low_side_adc.poll_sample() {
-                Some(s) => (
-                    s.i_ab,
-                    barefoc_stm32::Stm32LowSideFocAdc::infer_vbus_from_phx(
+            // Option B1 Active-Flux Ortega FOC at continuous 20 kHz (50 us) cadence.
+            // MT6701 is NEVER used for commutation; sampled at 1 kHz passively for verification.
+            let mut last_est = barefoc_core::motor::EstimatorOutput {
+                electrical_angle: ortega_ol_ea,
+                electrical_velocity: ortega_ol_vel,
+                lock_confidence: 0.0,
+                u_dq_injection: (0.0, 0.0),
+                fi_id_bias: 0.0,
+            };
+            let start_uq = sensorless_cfg.start_voltage_vf.min(voltage_limit);
+            let mut u_ab_applied = (0.0f32, 0.0f32);
+            for sub in 0..20u32 {
+                let t_us = Instant::now().as_micros();
+                let sub_dt = 50e-6f32;
+                if let Some(s) = low_side_adc.poll_sample() {
+                    ortega_last_iab = s.i_ab;
+                    ortega_last_vbus = barefoc_stm32::Stm32LowSideFocAdc::infer_vbus_from_phx(
                         s.v_bus,
                         0.5,
-                        SUPPLY_VOLTAGE,
-                    ),
-                ),
-                None => ((0.0, 0.0), SUPPLY_VOLTAGE),
-            };
-            applied_voltage = voltage_limit.min(2.0);
-            let accel = 200.0 * dt;
-            let dv = (ortega_target_elec_vel - ortega_ol_vel).clamp(-accel, accel);
-            ortega_ol_vel += dv;
-            ortega_ol_ea = normalize_angle(ortega_ol_ea + ortega_ol_vel * dt);
-            let (sa, ca) = sincos(ortega_ol_ea);
-            let u_ab = (-sa * applied_voltage, ca * applied_voltage);
-            let est = ortega_obs.update(u_ab, i_ab, v_bus, dt);
-            let ea = if est.lock_confidence > 0.5 {
-                est.electrical_angle
-            } else {
-                ortega_ol_ea
-            };
-            let (se, ce) = sincos(ea);
-            barefoc_core::motor::drive_alpha_beta_voltage(
-                &mut driver,
-                -se * applied_voltage,
-                ce * applied_voltage,
-            );
-            store_f32(&APPLIED_VOLTAGE_BITS, applied_voltage);
-            store_f32(&MOT_VEL_TARGET_BITS, ortega_target_elec_vel / POLE_PAIRS);
-            if tick % 50 == 0 {
-                let mt_elec_deg =
-                    normalize_angle((prev_mot_pos - zero_angle) * POLE_PAIRS * sensor_dir)
-                        .to_degrees();
-                let est_elec_deg = normalize_angle(est.electrical_angle).to_degrees();
-                rprintln!(
-                    "[ORTEGA] est_el={} mt_el={} | est_rpm={} mt_rpm={} | conf={}",
-                    est_elec_deg as i32,
-                    mt_elec_deg as i32,
-                    ((est.electrical_velocity / POLE_PAIRS) * (30.0 / PI)) as i32,
-                    (mot_vel * (30.0 / PI)) as i32,
-                    (est.lock_confidence * 100.0) as i32,
+                        supply_voltage,
+                    );
+                }
+                let accel = sensorless_cfg.ramp_accel_elec_rad_s2 * sub_dt;
+                let dv = (ortega_target_elec_vel - ortega_ol_vel).clamp(-accel, accel);
+                ortega_ol_vel += dv;
+                ortega_ol_ea = normalize_angle(ortega_ol_ea + ortega_ol_vel * sub_dt);
+
+                let u_ol_mag = if ortega_target_elec_vel >= 0.0 { start_uq } else { -start_uq };
+                if sub == 0 && ortega_vel_integ == 0.0 {
+                    let (sa, ca) = sincos(ortega_ol_ea);
+                    u_ab_applied = (-sa * u_ol_mag, ca * u_ol_mag);
+                }
+                let est = ortega_obs.update(u_ab_applied, ortega_last_iab, ortega_last_vbus, sub_dt);
+                last_est = est;
+
+                let (ea, uq_cmd) = if est.lock_confidence > 0.5 {
+                    let vel_err = ortega_target_elec_vel - est.electrical_velocity;
+                    ortega_vel_integ = (ortega_vel_integ + 0.05 * vel_err * sub_dt)
+                        .clamp(-voltage_limit, voltage_limit);
+                    let uq = (0.008 * vel_err + ortega_vel_integ)
+                        .clamp(-voltage_limit, voltage_limit);
+                    (est.electrical_angle, uq)
+                } else {
+                    ortega_vel_integ = u_ol_mag;
+                    (ortega_ol_ea, u_ol_mag)
+                };
+                applied_voltage = uq_cmd.abs();
+                let (se, ce) = sincos(ea);
+                u_ab_applied = (-se * uq_cmd, ce * uq_cmd);
+                barefoc_core::motor::drive_alpha_beta_voltage(
+                    &mut driver,
+                    u_ab_applied.0,
+                    u_ab_applied.1,
                 );
+                store_f32(&APPLIED_VOLTAGE_BITS, applied_voltage);
+                store_f32(&MOT_VEL_TARGET_BITS, ortega_target_elec_vel / POLE_PAIRS);
+
+                if sub == 19 && tick % 50 == 0 {
+                    let mt_elec_deg =
+                        normalize_angle((prev_mot_pos - zero_angle) * POLE_PAIRS * sensor_dir)
+                            .to_degrees();
+                    let est_elec_deg = normalize_angle(last_est.electrical_angle).to_degrees();
+                    let i_mag_ma = (barefoc_core::math::sqrt(
+                        ortega_last_iab.0 * ortega_last_iab.0
+                            + ortega_last_iab.1 * ortega_last_iab.1,
+                    ) * 1000.0) as i32;
+                    let iq_meas_ma = ((-se * ortega_last_iab.0 + ce * ortega_last_iab.1) * 1000.0) as i32;
+                    rprintln!(
+                        "[ORTEGA] est_el={} mt_el={} | est_rpm={} mt_rpm={} | imag={}mA iq={}mA uq={}mV conf={}",
+                        est_elec_deg as i32,
+                        mt_elec_deg as i32,
+                        ((last_est.electrical_velocity / POLE_PAIRS) * (30.0 / PI)) as i32,
+                        (mot_vel * (30.0 / PI)) as i32,
+                        i_mag_ma,
+                        iq_meas_ma,
+                        (uq_cmd * 1000.0) as i32,
+                        (last_est.lock_confidence * 100.0) as i32,
+                    );
+                }
+                let wait_until = t_us.saturating_add(50);
+                while Instant::now().as_micros() < wait_until {
+                    core::hint::spin_loop();
+                }
             }
         } else if !armed && applied_voltage != 0.0 {
             applied_voltage = 0.0;
@@ -2923,7 +2980,7 @@ pub async fn run(_spawner: Spawner) {
         }
 
         LOOP_COUNT.fetch_add(1, Ordering::Relaxed);
-        if armed && mode == 8 {
+        if armed && (mode == 8 || mode == 9) {
             embassy_futures::yield_now().await;
         } else {
             Timer::after_micros(500).await;

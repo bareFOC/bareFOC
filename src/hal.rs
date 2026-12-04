@@ -2,6 +2,10 @@
 
 #![allow(dead_code)]
 
+#[cfg(mcu_stm32h503cb)]
+use barefoc_core::traits::{BootloaderHandoff, Watchdog};
+#[cfg(mcu_stm32h503cb)]
+use barefoc_multibus::MultiBusTarget;
 use embedded_hal::digital::OutputPin;
 use embedded_hal::spi::{Operation, SpiBus, SpiDevice};
 
@@ -49,6 +53,41 @@ pub fn iwdg_feed() {
     unsafe {
         core::ptr::write_volatile(IWDG_BASE as *mut u32, 0xAAAA);
     }
+}
+
+/// Platform watchdog handle accessed through the hardware-agnostic [`Watchdog`]
+/// trait instead of direct `barefoc_stm32::feed_iwdg` calls.
+#[cfg(mcu_stm32h503cb)]
+static PORTABILITY_WATCHDOG: barefoc_stm32::Stm32Watchdog = barefoc_stm32::Stm32Watchdog;
+
+/// Feed the independent watchdog via the portable [`Watchdog`] trait.
+#[cfg(mcu_stm32h503cb)]
+pub fn watchdog_feed() {
+    let mut wdg = PORTABILITY_WATCHDOG;
+    wdg.feed();
+}
+
+/// Clear the BareBoot boot-loop guard via the portable [`Watchdog`] trait.
+#[cfg(mcu_stm32h503cb)]
+pub fn watchdog_clear_boot_guard() {
+    let mut wdg = PORTABILITY_WATCHDOG;
+    wdg.clear_boot_guard();
+}
+
+/// Record active bus metadata through the portable [`BootloaderHandoff`] trait.
+#[cfg(mcu_stm32h503cb)]
+pub fn bootloader_set_active_bus(bus_type: u8, node_id: u8) {
+    let mut boot = barefoc_stm32::stm32h5::Stm32H5Bootloader::new();
+    boot.set_active_bus(bus_type, node_id);
+}
+
+/// Poll a host bus target through the hardware-agnostic [`MultiBusTarget`]
+/// trait. The concrete target owns its `RegServer` context; the scratch table
+/// is only passed to satisfy the portable trait's signature.
+#[cfg(mcu_stm32h503cb)]
+pub fn poll_host_bus<T: MultiBusTarget>(target: &mut T) {
+    let mut scratch = barefoc_core::ControlTable::new();
+    let _ = target.poll_service(&mut scratch);
 }
 
 /// Configure STM32G431 clocks (HSI 16 MHz / 4 * 85 / 2 = 170 MHz SYSCLK).

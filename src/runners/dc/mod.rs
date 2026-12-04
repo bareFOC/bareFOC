@@ -535,12 +535,8 @@ async fn motor_task(
     mut uart: Option<Uart<'static, Blocking>>,
     mut vsens_pin: Stm32AdcPin,
 ) {
-    let (mut universal_led, power_led, mut comm_led) =
-        crate::bsp::embassy_bsp::take_status_indicators!(leds);
-    if let Some(mut pled) = power_led {
-        pled.set_on();
-        core::mem::forget(pled);
-    }
+    let mut indicators = crate::bsp::embassy_bsp::take_status_indicators!(leds);
+    indicators.init_power_on();
     TMAG_DETECTED.store(has_sensor, Ordering::Relaxed);
     let mut ticker = Ticker::every(Duration::from_millis(1));
     let mut loop_count: u32 = 0;
@@ -1105,7 +1101,14 @@ async fn motor_task(
                                 tmag_rs::MagneticField3D::DEFAULT_MIN_MAGNITUDE_MT,
                             ) {
                                 #[cfg(kinematics_2dof)]
-                                let unwrapped = unwrap_2dof.update(angles);
+                                let unwrapped = if !calib2d.is_perimeter_sweep_active()
+                                    && !calib2d.is_star_scan_active()
+                                    && boundary_lut.fits_within_pi()
+                                {
+                                    unwrap_2dof.update_anchored(angles, boundary_lut.center)
+                                } else {
+                                    unwrap_2dof.update(angles)
+                                };
                                 #[cfg(not(kinematics_2dof))]
                                 let unwrapped = angles;
                                 let now_us = CLOCK.now_us();
@@ -1183,6 +1186,10 @@ async fn motor_task(
                             s.motors[ib].target = 0.0;
                         });
                         apply_calib2d_result(&res, &mut boundary_lut);
+                        if res.boundary.fits_within_pi() {
+                            last_2dof_angles =
+                                unwrap_2dof.update_anchored(last_2dof_angles, res.boundary.center);
+                        }
                         calib2d_pair = None;
                         calib2d_use_joint_sensor = false;
                         rprintln!("2D perimeter-sweep done");
@@ -1541,19 +1548,18 @@ async fn motor_task(
             }
         }
 
-        if let Some(ref mut cled) = comm_led {
-            let now_ms = Instant::now().as_millis() as u32;
-            let connected = HOST_BUS_SEEN.load(Ordering::Relaxed)
-                && now_ms.wrapping_sub(HOST_BUS_LAST_MS.load(Ordering::Relaxed)) < 1500;
-            let phase = now_ms % 1000;
-            cled.set(connected && (phase < 80 || (180..260).contains(&phase)));
-        }
+        let now_ms = Instant::now().as_millis() as u32;
+        let connected = HOST_BUS_SEEN.load(Ordering::Relaxed)
+            && now_ms.wrapping_sub(HOST_BUS_LAST_MS.load(Ordering::Relaxed)) < 1500;
+        indicators.update_comm_heartbeat(now_ms, connected);
+        let has_warning = !TMAG_DETECTED.load(Ordering::Relaxed) || ct_err != 0;
+        indicators.update_warning(now_ms, has_warning);
 
         let any_enabled = motors.iter().any(|m| m.enabled != 0);
         let log_interval = if any_enabled { 100 } else { 500 };
         if loop_count % log_interval == 0 {
-            if let Some(ref mut uled) = universal_led {
-                if !TMAG_DETECTED.load(Ordering::Relaxed) || ct_err != 0 {
+            if let Some(ref mut uled) = indicators.universal {
+                if has_warning {
                     uled.toggle();
                 } else {
                     uled.set_off();

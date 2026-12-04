@@ -70,7 +70,7 @@
 //!
 //! Faults (auto-disarm): 1 = position/joint error > STALL_LIMIT for 1 s,
 //!                        2 = overspeed, 3 = host command timeout,
-//!                        4 = calibration failed.
+//!                        4 = calibration failed, 5 = sensor/encoder fault.
 //!
 //! Because the board -> host UART wire is unreliable, all values are also
 //! published in `#[no_mangle]` atomics for SWD reads (resolve addresses with
@@ -666,11 +666,8 @@ pub async fn run(_spawner: Spawner) {
     crate::bsp::embassy_bsp::apply_initial_pins!(p);
 
     let leds = crate::bsp::embassy_bsp::take_status_led_peripherals!(p);
-    let (mut universal_led, mut power_led, mut comm_led) =
-        crate::bsp::embassy_bsp::take_status_indicators!(leds);
-    if let Some(ref mut pled) = power_led {
-        pled.set_on();
-    }
+    let mut indicators = crate::bsp::embassy_bsp::take_status_indicators!(leds);
+    indicators.init_power_on();
 
     #[cfg(not(feature = "uart"))]
     let mut i2c_cfg = embassy_stm32::i2c::Config::default();
@@ -1326,7 +1323,7 @@ pub async fn run(_spawner: Spawner) {
                     demo_active = !demo_active;
                     demo_state = if demo_active { 1 } else { 0 };
                     demo_wait = 0.0;
-                    if let Some(ref mut cled) = comm_led {
+                    if let Some(ref mut cled) = indicators.comm {
                         cled.set_off();
                     }
                     creply!("[CMD] DEMO {}", if demo_active { "START +360/-360" } else { "STOP" });
@@ -1580,9 +1577,13 @@ pub async fn run(_spawner: Spawner) {
                     applied_voltage = 0.0;
                     driver.set_pwm(0.0, 0.0, 0.0);
                     driver.disable();
-                    if let Some(ref mut uled) = universal_led {
-                    uled.set_off();
-                }
+                    fault = 0;
+                    FAULT_CODE.store(0, Ordering::Relaxed);
+                    mot_enc.clear_fault();
+                    act.output_sensor.clear_fault();
+                    if let Some(ref mut uled) = indicators.universal {
+                        uled.set_off();
+                    }
                     RUN_STATE.store(0, Ordering::Relaxed);
                     creply!("[CMD] STOPPED");
                     #[cfg(feature = "uart")]
@@ -2170,7 +2171,7 @@ pub async fn run(_spawner: Spawner) {
                 mode = 0;
                 applied_voltage = 0.0;
                 RUN_STATE.store(0, Ordering::Relaxed);
-                if let Some(ref mut uled) = universal_led {
+                if let Some(ref mut uled) = indicators.universal {
                     uled.set_off();
                 }
                 table_set!(0x02, &[0u8]);
@@ -2225,7 +2226,7 @@ pub async fn run(_spawner: Spawner) {
                 mode = 0;
                 applied_voltage = 0.0;
                 RUN_STATE.store(0, Ordering::Relaxed);
-                if let Some(ref mut uled) = universal_led {
+                if let Some(ref mut uled) = indicators.universal {
                     uled.set_off();
                 }
                 table_set!(0x02, &[0u8]);
@@ -2360,25 +2361,6 @@ pub async fn run(_spawner: Spawner) {
             } else {
                 overspeed_timer = 0.0;
             }
-
-            if fault != 0 {
-                armed = false;
-                mode = 0;
-                sweep_active = false;
-                vel_integ = 0.0;
-                mot_vel_target = 0.0;
-                applied_voltage = 0.0;
-                #[cfg(not(feature = "uart"))]
-                let _ = i2c_target.server_mut().map_mut().set(0x02, &[0u8]);
-                driver.set_pwm(0.0, 0.0, 0.0);
-                driver.disable();
-                if let Some(ref mut uled) = universal_led {
-                    uled.set_off();
-                }
-                RUN_STATE.store(0, Ordering::Relaxed);
-                FAULT_CODE.store(fault, Ordering::Relaxed);
-                rprintln!("[FAULT {}] -> disarmed", fault);
-            }
         } else if armed && mode == 4 {
             // TORQUE: voltage effort directly.
             applied_voltage = target_effort.clamp(-limit_voltage, limit_voltage);
@@ -2400,6 +2382,33 @@ pub async fn run(_spawner: Spawner) {
             applied_voltage = 0.0;
             driver.set_pwm(0.0, 0.0, 0.0);
         }
+
+        // ---- Sensor cutoff / CRC fault & unified safety disarm ------------
+        if fault == 0
+            && (mot_enc.telemetry().fault_flag || act.output_sensor.telemetry().fault_flag)
+        {
+            fault = 5;
+            FAULT_CODE.store(5, Ordering::Relaxed);
+        }
+        if armed && fault != 0 {
+            armed = false;
+            mode = 0;
+            sweep_active = false;
+            vel_integ = 0.0;
+            mot_vel_target = 0.0;
+            applied_voltage = 0.0;
+            #[cfg(not(feature = "uart"))]
+            let _ = i2c_target.server_mut().map_mut().set(0x02, &[0u8]);
+            driver.set_pwm(0.0, 0.0, 0.0);
+            driver.disable();
+            if let Some(ref mut uled) = indicators.universal {
+                uled.set_off();
+            }
+            RUN_STATE.store(0, Ordering::Relaxed);
+            FAULT_CODE.store(fault, Ordering::Relaxed);
+            rprintln!("[FAULT {}] -> disarmed", fault);
+        }
+        indicators.update_warning(now.as_millis() as u32, fault != 0);
 
             // ---- Trajectory recorder (while armed) ----------------------------
         if armed && traj_idx < TRAJ_N {
@@ -2437,7 +2446,6 @@ pub async fn run(_spawner: Spawner) {
 
             if mt.fault_flag {
                 rprintln!("[WARN] encoder CRC exhausted");
-                mot_enc.clear_fault();
             }
 
             // Output-encoder / joint telemetry (always emitted so the host

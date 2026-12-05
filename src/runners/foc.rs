@@ -1306,20 +1306,43 @@ mod dc_only {
                     } else {
                         diff_tx.forward(&[motors[ia].shaft_angle(), motors[ib].shaft_angle()])
                     };
+                    // Tap detection inputs: measured pair currents plus the
+                    // per-motor active current limits (probe ceiling while a
+                    // sweep is active). No current sense on either axis
+                    // selects the calibrator's angle-only tap mode.
+                    let has_cs_pair = motors[ia]
+                        .current_sense()
+                        .map(|cs| cs.has_current_sense())
+                        .unwrap_or(false)
+                        && motors[ib]
+                            .current_sense()
+                            .map(|cs| cs.has_current_sense())
+                            .unwrap_or(false);
+                    let calib_currents = [last_currents_a[ia], last_currents_a[ib]];
+                    let calib_current_limits = if has_cs_pair {
+                        [motors[ia].current_limit, motors[ib].current_limit]
+                    } else {
+                        [0.0, 0.0]
+                    };
                     let step_res = {
                         let (m1, m2) = split_pair_mut(motors, ia, ib);
                         calib2d.step_perimeter_sweep(
                             m1,
                             m2,
                             cur_j,
+                            calib_currents,
+                            calib_current_limits,
                             &CLOCK,
                             calib2d_use_joint_sensor,
                         )
                     };
                     match step_res {
                         Ok(None) => {
-                            let ray = calib2d.current_ray;
-                            SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = ray);
+                            // Break-free-chord progress map: Seek 0-10,
+                            // Chords 10-30, Nudges 30-45, Star 45-85,
+                            // Recentre 85-100.
+                            let progress = calib2d.progress;
+                            SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = progress);
                         }
                         Ok(Some(res)) => {
                             restore_calibration_probe(

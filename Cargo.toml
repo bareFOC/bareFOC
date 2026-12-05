@@ -99,3 +99,12 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = false
+
+[profile.release.package.barefoc-core]
+opt-level = "s"
+
+[profile.release.package.barefoc-drivers]
+opt-level = "s"
+
+[profile.release.package.barefoc-stm32]
+opt-level = "s"

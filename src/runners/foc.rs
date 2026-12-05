@@ -1101,6 +1101,21 @@ mod dc_only {
                         cfg.stall_timeout_ms = 0;
                         cfg.max_enable_step_rad = 0.0;
                     }
+                    #[cfg(kinematics_2dof)]
+                    if coupling_mask != 0
+                        && resolve_2dof_pair(coupling_mask, None)
+                            .map(|(ia, ib)| i == ia || i == ib)
+                            .unwrap_or(false)
+                    {
+                        // Coupled pair is driven in joint space by the
+                        // assembly; per-motor shaft targets are stale in
+                        // this mode, so enable-step/runaway/stall/angle-jump
+                        // guards would false-trip and disarm the pair.
+                        cfg.stall_timeout_ms = 0;
+                        cfg.runaway_timeout_ms = 0;
+                        cfg.max_enable_step_rad = 0.0;
+                        cfg.max_angle_jump_rad = 0.0;
+                    }
                 }
 
                 if i == 0 {
@@ -1122,10 +1137,23 @@ mod dc_only {
                         }
                     }
                 }
-                let sensor_status = mot
-                    .sensor()
-                    .map(|sens| sens.status())
-                    .unwrap_or(SensorStatus::Ok);
+                #[cfg(kinematics_2dof)]
+                let coupled_pair = coupling_mask != 0
+                    && resolve_2dof_pair(coupling_mask, None)
+                        .map(|(ia, ib)| i == ia || i == ib)
+                        .unwrap_or(false);
+                #[cfg(not(kinematics_2dof))]
+                let coupled_pair = false;
+                // In coupled mode joint feedback comes from the assembly
+                // mag-angle path; the per-motor CORDIC angle register
+                // status (and motor 2's dummy sensor) must not disarm.
+                let sensor_status = if coupled_pair {
+                    SensorStatus::Ok
+                } else {
+                    mot.sensor()
+                        .map(|sens| sens.status())
+                        .unwrap_or(SensorStatus::Ok)
+                };
                 let active_probe_lim = if calibrators[i].is_discovering_limits() {
                     Some(calibrators[i].config.probe_limit)
                 } else {

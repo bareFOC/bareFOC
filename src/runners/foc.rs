@@ -1100,8 +1100,20 @@ mod dc_only {
 
                 if i == 0 {
                     if let Some(sensor) = mot.sensor() {
-                        if sensor.consecutive_errors() >= 3 {
+                        // Rate-limited to ~1/s (1 ms loop): persistent read
+                        // errors, or an exact-zero field (brownout config
+                        // loss: reads succeed, conversions stopped).
+                        let fault = sensor.consecutive_errors() >= 3
+                            || (has_sensor && mag_xyz[0][3] == 0.0);
+                        if fault && loop_count & 0x3FF == 0 {
                             let _ = i2c1_bus.recover_bus();
+                            // Rewrite cached TMAG configuration: a brownout
+                            // POR resets device registers while the driver
+                            // cache desyncs (reads then succeed with zero
+                            // conversions until reconfigured).
+                            if let Some(sensor) = mot.sensor_mut() {
+                                let _ = sensor.recover();
+                            }
                         }
                     }
                 }

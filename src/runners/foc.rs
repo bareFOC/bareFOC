@@ -439,6 +439,11 @@ mod dc_only {
         let bus_hz = if desired_hz > 0 { desired_hz } else { 400_000 };
         let mut i2c_cfg = I2cConfig::default();
         i2c_cfg.frequency = Hertz(bus_hz);
+        // Fail fast on a wedged sensor bus: the default 1000 ms blocking
+        // timeout lets one stuck TMAG5273 transaction stall the 1 kHz
+        // motor loop (frozen telemetry). 10 ms >> a 6-byte burst at
+        // 400 kHz (~0.2 ms) while bounding wedge stalls.
+        i2c_cfg.timeout = Duration::from_millis(10);
         let i2c1 = I2c::new_blocking(sbus.bus, sbus.scl, sbus.sda, i2c_cfg);
         let mut i2c1_bus = Stm32I2cBusControl::new(
             crate::bsp::embassy_bsp::SENSOR_BUS_PAC,

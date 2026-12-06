@@ -145,10 +145,10 @@ macro_rules! assemble_motor_channels {
                 barefoc_core::motor::HfiConfig::default(),
             );
             sensorless.id_if_amps = 0.8;
-            sensorless.iq_if_amps = 1.2;
-            sensorless.ramp_accel_elec_rad_s2 = 5.0;
+            sensorless.iq_if_amps = 1.4;
+            sensorless.ramp_accel_elec_rad_s2 = 4.0;
 
-            rprintln!("Miniata Ortega FOC ready (DISARMED). Cmds: E<rad/s>[,<sec>] s I<iq> D<id> C<accel> V<vlim> U<vbus>");
+            rprintln!("Miniata Ortega FOC ready (DISARMED). Cmds: E<rad/s>[,<sec>] s I<iq> D<id> C<accel> V<vlim> U<vbus> R<r_eff> G<gamma> L<min_lock> P<pll_kp> K<pll_ki>");
 
             #[repr(C)]
             #[derive(Clone, Copy)]
@@ -161,12 +161,18 @@ macro_rules! assemble_motor_channels {
                 iq_ma: i16,
                 uq_mv: i16,
                 conf: i16,
+                act_mag_uwb: i16,
+                mag_conf: i16,
+                vel_conf: i16,
+                resid_mv: i16,
+                est_err: i16,
+                vbus_cv: i16,
             }
             #[repr(C)]
             struct FlightRec {
                 magic: u32,
                 count: u32,
-                entries: [OrtegaSnap; 24],
+                entries: [OrtegaSnap; 64],
             }
             const FLIGHT_SIZE: usize = core::mem::size_of::<FlightRec>();
             #[link_section = ".uninit"]
@@ -174,7 +180,7 @@ macro_rules! assemble_motor_channels {
                 core::mem::MaybeUninit::uninit();
             // SAFETY: Single-threaded Embassy main task owns FLIGHT_REC_MEM in .uninit SRAM.
             let flight = unsafe { &mut *(core::ptr::addr_of_mut!(FLIGHT_REC_MEM) as *mut FlightRec) };
-            if flight.magic == 0x4F52_5447 && flight.count > 0 && flight.count <= 24 {
+            if flight.magic == 0x4F52_5447 && flight.count > 0 && flight.count <= 64 {
                 let n = flight.count as usize;
                 rprintln!("[FLIGHT] dumping {} samples from previous run:", n);
                 for idx in 0..n {
@@ -188,6 +194,9 @@ macro_rules! assemble_motor_channels {
             }
 
             let mut armed = false;
+            let mut dir_sign = 1.0f32;
+            let mut dir_sign_auto = true;
+            let mut enc_zero_el = 0.0f32;
             let mut target_elec_vel = 0.0f32;
             let mut supply_voltage = 5.0f32;
             let mut voltage_limit = 1.5f32;
@@ -195,8 +204,13 @@ macro_rules! assemble_motor_channels {
             let mut end_tick: u32 = 0;
             let mut prev_mot_pos = 0.0f32;
             let mut mot_vel = 0.0f32;
+            let mut enc_prev_us: u32 = 0;
+            let mut wait_misses: u32 = 0;
             let mut last_i_ab = (0.0f32, 0.0f32);
             let mut last_i_abc = (0.0f32, 0.0f32, 0.0f32);
+            let mut last_bemf = (0.0f32, 0.0f32, 0.0f32);
+            let mut last_ph_v = [0.0f32; 3];
+            let mut last_vbus = supply_voltage;
             let mut cmd_buf = [0u8; 64];
             let mut cmd_len: usize = 0;
             let pole_pairs = $crate::bsp::POLE_PAIRS as f32;
@@ -262,6 +276,192 @@ macro_rules! assemble_motor_channels {
                                         rprintln!("[CMD] vbus={}mV", (supply_voltage * 1000.0) as i32);
                                     }
                                 }
+                                b'R' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.set_r_eff(v);
+                                        rprintln!("[CMD] r_eff={}mOhm", (sensorless.ortega.config().r_eff_ohm * 1000.0) as i32);
+                                    }
+                                }
+                                b'G' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.gamma = v;
+                                        rprintln!("[CMD] gamma={}", sensorless.ortega.config().gamma as i32);
+                                    }
+                                }
+                                b'L' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.min_lock_elec_vel_rad_s = v.max(0.0);
+                                        rprintln!("[CMD] min_lock={}rad/s", sensorless.ortega.config().min_lock_elec_vel_rad_s as i32);
+                                    }
+                                }
+                                b'P' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.pll_kp = v;
+                                        rprintln!("[CMD] pll_kp={}", sensorless.ortega.config().pll_kp as i32);
+                                    }
+                                }
+                                b'K' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.pll_ki = v;
+                                        rprintln!("[CMD] pll_ki={}", sensorless.ortega.config().pll_ki as i32);
+                                    }
+                                }
+                                b'Q' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.l_q_h = (v * 1.0e-6).max(0.0);
+                                        rprintln!("[CMD] l_q={}uH", (sensorless.ortega.config.l_q_h * 1.0e6) as i32);
+                                    }
+                                }
+                                b'M' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.lambda_m_wb = (v * 1.0e-3).max(1.0e-6);
+                                        rprintln!("[CMD] lambda_m={}uWb", (sensorless.ortega.config.lambda_m_wb * 1.0e6) as i32);
+                                    }
+                                }
+                                b'W' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        if v == 0.0 {
+                                            dir_sign_auto = true;
+                                            rprintln!("[CMD] dir=auto (encoder diagnostic)");
+                                        } else {
+                                            dir_sign_auto = false;
+                                            sensorless.set_direction_sign(v);
+                                            dir_sign = sensorless.direction_sign;
+                                            rprintln!("[CMD] dir_sign={}", dir_sign as i32);
+                                        }
+                                    }
+                                }
+                                b'B' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.bemf_crosscheck_enabled = v > 0.5;
+                                        rprintln!("[CMD] bemf_crosscheck={}", sensorless.ortega.config.bemf_crosscheck_enabled as i32);
+                                    }
+                                }
+                                b'b' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.bemf_pll_gain = v.max(0.0);
+                                        rprintln!("[CMD] bemf_pll_gain={}", sensorless.ortega.config.bemf_pll_gain as i32);
+                                    }
+                                }
+                                b'v' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.bemf_vel_fusion_gain = v.max(0.0);
+                                        rprintln!("[CMD] bemf_vel_fusion_gain={}", sensorless.ortega.config.bemf_vel_fusion_gain as i32);
+                                    }
+                                }
+                                b'x' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.v_dead_v = v.clamp(0.0, 1.0);
+                                        rprintln!("[CMD] v_dead={}mV", (sensorless.ortega.config.v_dead_v * 1000.0) as i32);
+                                    }
+                                }
+                                b'o' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        enc_zero_el = barefoc_core::math::normalize_angle(v.to_radians());
+                                        rprintln!("[CMD] enc_zero_el={}", enc_zero_el.to_degrees() as i32);
+                                    }
+                                }
+                                b'Z' => {
+                                    // Two-point DC resistance: apply the configured D<id>
+                                    // for ~300 ms and report (id, ud). Run twice with
+                                    // different D to solve R_eff and V_dead.
+                                    driver.enable();
+                                    driver.set_pwm(0.0, 0.0, 0.0);
+                                    low_side_adc.init();
+                                    low_side_adc.calibrate_zero_offsets(16);
+                                    sensorless.reset();
+                                    sensorless.align_ticks = 20_000; // 1 s align: let id PI settle
+                                    let vmax = (voltage_limit * 0.5).min(2.5);
+                                    let mut id_sum = 0.0f32;
+                                    let mut ud_sum = 0.0f32;
+                                    let mut avg_n = 0u32;
+                                    for zi in 0..20_000u32 {
+                                        if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                            last_i_ab = s.i_ab;
+                                        }
+                                        sensorless.step_ortega_if(
+                                            &mut driver, 0.0, vmax, last_i_ab, supply_voltage, 50e-6,
+                                        );
+                                        if zi >= 18_000 {
+                                            id_sum += sensorless.last_id;
+                                            ud_sum += sensorless.last_ud;
+                                            avg_n += 1;
+                                        }
+                                    }
+                                    driver.disable();
+                                    let id_avg = if avg_n > 0 { id_sum / avg_n as f32 } else { sensorless.last_id };
+                                    let ud_avg = if avg_n > 0 { ud_sum / avg_n as f32 } else { sensorless.last_ud };
+                                    rprintln!(
+                                        "[Z] id={}mA ud={}mV",
+                                        (id_avg * 1000.0) as i32,
+                                        (ud_avg * 1000.0) as i32
+                                    );
+                                }
+                                b'H' => {
+                                    // All-Hi-Z coast-down lambda_m: spin up in I/f,
+                                    // float all phases, measure BEMF peak and period.
+                                    let (vel_s, coast_s) = match arg.find(',') {
+                                        Some(idx) => (&arg[..idx], barefoc_commander::parse_f32(&arg[idx + 1..]).unwrap_or(0.05)),
+                                        None => (arg, 0.05),
+                                    };
+                                    let tgt = barefoc_commander::parse_f32(vel_s).unwrap_or(800.0);
+                                    driver.enable();
+                                    driver.set_pwm(0.0, 0.0, 0.0);
+                                    low_side_adc.init();
+                                    low_side_adc.calibrate_zero_offsets(16);
+                                    sensorless.reset();
+                                    let vmax = (voltage_limit * 0.5).min(2.5);
+                                    for _ in 0..30_000u32 {
+                                        if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                            last_i_ab = s.i_ab;
+                                        }
+                                        sensorless.step_ortega_if(
+                                            &mut driver, tgt, vmax, last_i_ab, supply_voltage, 50e-6,
+                                        );
+                                    }
+                                    driver.set_phase_state(
+                                        barefoc_core::traits::driver::PhaseState::PHASE_OFF,
+                                        barefoc_core::traits::driver::PhaseState::PHASE_OFF,
+                                        barefoc_core::traits::driver::PhaseState::PHASE_OFF,
+                                    );
+                                    let n = (coast_s * 20_000.0) as u32;
+                                    let mut peak = 0.0f32;
+                                    let mut prev_sign = 0i32;
+                                    let mut last_cross_us = 0u64;
+                                    let mut half_period_us = 0u32;
+                                    let mut have_period = false;
+                                    for _ in 0..n {
+                                        if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                            let e = s.ph_v[0] - s.common_v;
+                                            if e.abs() > peak {
+                                                peak = e.abs();
+                                            }
+                                            let sign = if e >= 0.0 { 1 } else { -1 };
+                                            if prev_sign != 0 && sign != prev_sign {
+                                                let now = barefoc_core::common::time::Clock::now_us(clock) as u64;
+                                                if last_cross_us != 0 {
+                                                    half_period_us = now.saturating_sub(last_cross_us) as u32;
+                                                    have_period = true;
+                                                }
+                                                last_cross_us = now;
+                                            }
+                                            prev_sign = sign;
+                                        }
+                                    }
+                                    driver.disable();
+                                    let lambda_uwb = if have_period && half_period_us > 0 {
+                                        let t_e = 2.0 * half_period_us as f32 * 1.0e-6;
+                                        peak * t_e / core::f32::consts::TAU * 1.0e6
+                                    } else {
+                                        0.0
+                                    };
+                                    rprintln!(
+                                        "[H] peak={}mV half_period={}us lambda={}uWb",
+                                        (peak * 1000.0) as i32,
+                                        half_period_us,
+                                        lambda_uwb as i32
+                                    );
+                                }
                                 b'F' => {
                                     let (vel_s, dur_s) = match arg.find(',') {
                                         Some(idx) => (&arg[..idx], barefoc_commander::parse_f32(&arg[idx + 1..]).unwrap_or(3.0)),
@@ -270,6 +470,7 @@ macro_rules! assemble_motor_channels {
                                     let target_vel = barefoc_commander::parse_f32(vel_s).unwrap_or(10.0);
                                     driver.enable();
                                     use barefoc_core::traits::sensor::Sensor as _;
+                                    use barefoc_core::motor::RotorEstimator as _;
                                     let va = (voltage_limit * 0.5).min(1.0);
                                     barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, va, 0.0);
                                     embassy_time::Timer::after_millis(400).await;
@@ -286,6 +487,28 @@ macro_rules! assemble_motor_channels {
                                     let zero_el = barefoc_core::math::normalize_angle(a0 * pole_pairs * sdir);
                                     rprintln!("[SFOC] a0={} a1={} da={} sdir={} zero_el={}", (a0.to_degrees()) as i32, (a1.to_degrees()) as i32, (da.to_degrees()) as i32, sdir as i32, (zero_el.to_degrees()) as i32);
 
+                                    // Shadow Ortega (diagnostic only): spin sensored,
+                                    // run the observer on measured currents + applied
+                                    // voltage, log wrap(est - ea) vs speed.
+                                    low_side_adc.init();
+                                    low_side_adc.calibrate_zero_offsets(16);
+                                    sensorless.reset();
+                                    let ea0 = barefoc_core::math::normalize_angle(a1 * pole_pairs * sdir - zero_el);
+                                    sensorless.ortega.reset(ea0, 0.0);
+                                    flight.magic = 0x4F52_5447;
+                                    flight.count = 0;
+                                    let mut shadow_i_ab = (0.0f32, 0.0f32);
+                                    let mut shadow_est = sensorless.ortega.diagnostics();
+                                    let mut f_est_out = barefoc_core::motor::EstimatorOutput {
+                                        electrical_angle: ea0,
+                                        electrical_velocity: 0.0,
+                                        lock_confidence: 0.0,
+                                        u_dq_injection: (0.0, 0.0),
+                                        fi_id_bias: 0.0,
+                                    };
+                                    let mut f_uq_last = 0.0f32;
+                                    let mut f_ea_last = ea0;
+
                                     let mut integ = 0.0f32;
                                     let mut prev_a = a1;
                                     let mut f_vel = 0.0f32;
@@ -298,17 +521,186 @@ macro_rules! assemble_motor_channels {
                                         if d > core::f32::consts::PI { d -= core::f32::consts::TAU; }
                                         if d < -core::f32::consts::PI { d += core::f32::consts::TAU; }
                                         prev_a = a;
-                                        f_vel = f_vel * 0.95 + (d / 0.001) * 0.05;
+                                        f_vel = f_vel * 0.98 + (d / 0.001) * 0.02;
                                         let err = target_vel - f_vel;
-                                        integ = (integ + 0.5 * err * 0.001).clamp(-v_max, v_max);
-                                        let uq = (0.08 * err + integ).clamp(-v_max, v_max);
+                                        integ = (integ + 0.15 * err * 0.001).clamp(-v_max, v_max);
+                                        let uq = (0.03 * err + integ).clamp(-v_max, v_max);
                                         let ea = barefoc_core::math::normalize_angle(a * pole_pairs * sdir - zero_el);
                                         let (se, ce) = barefoc_core::math::sincos(ea);
                                         barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, -se * uq, ce * uq);
-                                        if t % 200 == 0 {
-                                            rprintln!("[SFOC] deg={} rpm={} uq={}mV", (a.to_degrees()) as i32, (f_vel * 30.0 / core::f32::consts::PI) as i32, (uq * 1000.0) as i32);
+                                        // Shadow observer substeps at 20 kHz (replaces 1 ms timer).
+                                        let mut est_out = barefoc_core::motor::EstimatorOutput {
+                                            electrical_angle: ea,
+                                            electrical_velocity: 0.0,
+                                            lock_confidence: 0.0,
+                                            u_dq_injection: (0.0, 0.0),
+                                            fi_id_bias: 0.0,
+                                        };
+                                        for _ in 0..20u32 {
+                                            if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                                shadow_i_ab = s.i_ab;
+                                            }
+                                            est_out = sensorless.ortega.update(
+                                                (-se * uq, ce * uq),
+                                                shadow_i_ab,
+                                                supply_voltage,
+                                                50e-6,
+                                            );
                                         }
-                                        embassy_time::Timer::after_micros(1000).await;
+                                        shadow_est = sensorless.ortega.diagnostics();
+                                        f_est_out = est_out;
+                                        f_uq_last = uq;
+                                        f_ea_last = ea;
+                                        if t % 200 == 0 {
+                                            let mut sh_err = est_out.electrical_angle - ea;
+                                            if sh_err > core::f32::consts::PI { sh_err -= core::f32::consts::TAU; }
+                                            if sh_err < -core::f32::consts::PI { sh_err += core::f32::consts::TAU; }
+                                            let est_rpm = (est_out.electrical_velocity / (pole_pairs * sdir)) * 30.0 / core::f32::consts::PI;
+                                            rprintln!("[SFOC] deg={} rpm={} uq={}mV", (a.to_degrees()) as i32, (f_vel * 30.0 / core::f32::consts::PI) as i32, (uq * 1000.0) as i32);
+                                            rprintln!("[SHADOW] ea={} est={} err={} conf={} est_rpm={} act={}uWb res={}mV",
+                                                ea.to_degrees() as i32,
+                                                est_out.electrical_angle.to_degrees() as i32,
+                                                sh_err.to_degrees() as i32,
+                                                (est_out.lock_confidence * 100.0) as i32,
+                                                est_rpm as i32,
+                                                (shadow_est.active_flux_magnitude_wb * 1.0e6) as i32,
+                                                (shadow_est.voltage_residual_v * 1000.0) as i32);
+                                            if (flight.count as usize) < 64 {
+                                                let idx = flight.count as usize;
+                                                let iq_sh = -se * shadow_i_ab.0 + ce * shadow_i_ab.1;
+                                                let f_rpm = (f_vel * 30.0 / core::f32::consts::PI) as i32;
+                                                flight.entries[idx] = OrtegaSnap {
+                                                    est_el: est_out.electrical_angle.to_degrees() as i16,
+                                                    mt_el: ea.to_degrees() as i16,
+                                                    ol_rpm: f_rpm as i16,
+                                                    est_rpm: est_rpm as i16,
+                                                    mt_rpm: f_rpm as i16,
+                                                    iq_ma: (iq_sh * 1000.0) as i16,
+                                                    uq_mv: (uq * 1000.0) as i16,
+                                                    conf: (est_out.lock_confidence * 100.0) as i16,
+                                                    act_mag_uwb: (shadow_est.active_flux_magnitude_wb * 1.0e6) as i16,
+                                                    mag_conf: (shadow_est.mag_confidence * 1000.0) as i16,
+                                                    vel_conf: (shadow_est.vel_confidence * 1000.0) as i16,
+                                                    resid_mv: (shadow_est.voltage_residual_v * 1000.0) as i16,
+                                                    est_err: sh_err.to_degrees() as i16,
+                                                    vbus_cv: 0,
+                                                };
+                                                flight.count += 1;
+                                            }
+                                        }
+                                    }
+                                    // Diagnostic handover: seed locked Ortega from the
+                                    // shadow observer (already spun up sensored) and run
+                                    // closed-loop. Characterizes observer lock at speed.
+                                    {
+                                        sensorless.ol_angle = f_est_out.electrical_angle;
+                                        sensorless.ol_vel = f_est_out.electrical_velocity;
+                                        sensorless.locked = true;
+                                        sensorless.vel_integ = f_uq_last;
+                                        sensorless.iq_integ = f_uq_last;
+                                        sensorless.ud_seed = 0.0;
+                                        sensorless.align_ticks = 0;
+                                        let mut herr = f_est_out.electrical_angle - f_ea_last;
+                                        if herr > core::f32::consts::PI { herr -= core::f32::consts::TAU; }
+                                        if herr < -core::f32::consts::PI { herr += core::f32::consts::TAU; }
+                                        rprintln!("[FHAND] theta={} omega={} uq={}mV conf={} err={} tgt={}",
+                                            f_est_out.electrical_angle.to_degrees() as i32,
+                                            f_est_out.electrical_velocity as i32,
+                                            (f_uq_last * 1000.0) as i32,
+                                            (f_est_out.lock_confidence * 100.0) as i32,
+                                            herr.to_degrees() as i32,
+                                            target_vel as i32);
+                                        if (flight.count as usize) < 64 {
+                                            let idx = flight.count as usize;
+                                            flight.entries[idx] = OrtegaSnap {
+                                                est_el: f_est_out.electrical_angle.to_degrees() as i16,
+                                                mt_el: f_ea_last.to_degrees() as i16,
+                                                ol_rpm: (target_vel * 30.0 / core::f32::consts::PI) as i16,
+                                                est_rpm: ((f_est_out.electrical_velocity / (pole_pairs * sdir)) * 30.0 / core::f32::consts::PI) as i16,
+                                                mt_rpm: (f_vel * 30.0 / core::f32::consts::PI) as i16,
+                                                iq_ma: 0,
+                                                uq_mv: (f_uq_last * 1000.0) as i16,
+                                                conf: (f_est_out.lock_confidence * 100.0) as i16,
+                                                act_mag_uwb: (shadow_est.active_flux_magnitude_wb * 1.0e6) as i16,
+                                                mag_conf: (shadow_est.mag_confidence * 1000.0) as i16,
+                                                vel_conf: (shadow_est.vel_confidence * 1000.0) as i16,
+                                                resid_mv: (shadow_est.voltage_residual_v * 1000.0) as i16,
+                                                est_err: herr.to_degrees() as i16,
+                                                vbus_cv: 0,
+                                            };
+                                            flight.count += 1;
+                                        }
+                                        let vmax_c = (voltage_limit * 0.5).min(2.5);
+                                        let mut c_i_ab = shadow_i_ab;
+                                        let mut c_est = f_est_out;
+                                        let mut c_prev_pos = prev_a;
+                                        let mut c_prev_us = barefoc_core::common::time::Clock::now_us(clock);
+                                        for block in 0..4000u32 {
+                                            for _ in 0..20u32 {
+                                                if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                                    c_i_ab = s.i_ab;
+                                                }
+                                                c_est = sensorless.step_ortega_if(
+                                                    &mut driver,
+                                                    target_vel * pole_pairs,
+                                                    vmax_c,
+                                                    c_i_ab,
+                                                    supply_voltage,
+                                                    50e-6,
+                                                );
+                                            }
+                                            encoder.update(clock);
+                                            let pos_c = encoder.get_angle();
+                                            let now_c = barefoc_core::common::time::Clock::now_us(clock);
+                                            let dt_c = ((now_c - c_prev_us) as f32 * 1.0e-6).max(1.0e-4);
+                                            let mut dpos_c = pos_c - c_prev_pos;
+                                            if dpos_c > core::f32::consts::PI { dpos_c -= core::f32::consts::TAU; }
+                                            if dpos_c < -core::f32::consts::PI { dpos_c += core::f32::consts::TAU; }
+                                            let mt_rpm_c = (dpos_c / dt_c) * 30.0 / core::f32::consts::PI;
+                                            c_prev_pos = pos_c;
+                                            c_prev_us = now_c;
+                                            if block % 200 == 0 {
+                                                let mt_el_c = barefoc_core::math::normalize_angle(pos_c * pole_pairs * sdir - zero_el).to_degrees() as i32;
+                                                let mut e_err_c = c_est.electrical_angle - f_ea_last;
+                                                let ea_c = barefoc_core::math::normalize_angle(pos_c * pole_pairs * sdir - zero_el);
+                                                e_err_c = c_est.electrical_angle - ea_c;
+                                                if e_err_c > core::f32::consts::PI { e_err_c -= core::f32::consts::TAU; }
+                                                if e_err_c < -core::f32::consts::PI { e_err_c += core::f32::consts::TAU; }
+                                                let diag_c = sensorless.ortega.diagnostics();
+                                                let ol_rpm_c = ((sensorless.ol_vel / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
+                                                let est_rpm_c = ((c_est.electrical_velocity / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
+                                                rprintln!("[CLOSED] ol={} est={} mt={} err={} conf={} act={}uWb res={}mV iq={}mA uq={}mV locked={}",
+                                                    ol_rpm_c, est_rpm_c, mt_rpm_c as i32, e_err_c.to_degrees() as i32,
+                                                    (c_est.lock_confidence * 100.0) as i32,
+                                                    (diag_c.active_flux_magnitude_wb * 1.0e6) as i32,
+                                                    (diag_c.voltage_residual_v * 1000.0) as i32,
+                                                    (sensorless.last_iq * 1000.0) as i32,
+                                                    (sensorless.last_uq * 1000.0) as i32,
+                                                    sensorless.locked as i32);
+                                                let _ = mt_el_c;
+                                                if (flight.count as usize) < 64 {
+                                                    let idx = flight.count as usize;
+                                                    flight.entries[idx] = OrtegaSnap {
+                                                        est_el: c_est.electrical_angle.to_degrees() as i16,
+                                                        mt_el: ea_c.to_degrees() as i16,
+                                                        ol_rpm: ol_rpm_c as i16,
+                                                        est_rpm: est_rpm_c as i16,
+                                                        mt_rpm: mt_rpm_c as i16,
+                                                        iq_ma: (sensorless.last_iq * 1000.0) as i16,
+                                                        uq_mv: (sensorless.last_uq * 1000.0) as i16,
+                                                        conf: (c_est.lock_confidence * 100.0) as i16,
+                                                        act_mag_uwb: (diag_c.active_flux_magnitude_wb * 1.0e6) as i16,
+                                                        mag_conf: (diag_c.mag_confidence * 1000.0) as i16,
+                                                        vel_conf: (diag_c.vel_confidence * 1000.0) as i16,
+                                                        resid_mv: (diag_c.voltage_residual_v * 1000.0) as i16,
+                                                        est_err: e_err_c.to_degrees() as i16,
+                                                        vbus_cv: 0,
+                                                    };
+                                                    flight.count += 1;
+                                                }
+                                            }
+                                        }
+                                        rprintln!("[FHAND] done locked={} conf={}", sensorless.locked as i32, (c_est.lock_confidence * 100.0) as i32);
                                     }
                                     driver.disable();
                                     rprintln!("[SFOC] done");
@@ -329,6 +721,336 @@ macro_rules! assemble_motor_channels {
                                     }
                                     driver.disable();
                                 }
+                                b'p' => {
+                                    // Stepped-field start (diagnostic): rotate the voltage
+                                    // vector in -30deg elec steps (positive mech with
+                                    // dir_sign=-1) with controllable dwell, observer in
+                                    // shadow. Usage: P<dwell_ms>,<dur_s>
+                                    // Usage: p<dwell0_ms>,<dwell1_ms>,<dur_s> (dwell ramps
+                                    // linearly in time) or legacy p<dwell_ms>,<dur_s>.
+                                    let mut dwell0_ms = 120.0f32;
+                                    let mut dwell1_ms = 120.0f32;
+                                    let mut dur_s = 5.0f32;
+                                    if let Some(i1) = arg.find(',') {
+                                        if let Ok(v) = barefoc_commander::parse_f32(&arg[..i1]) {
+                                            dwell0_ms = v;
+                                            dwell1_ms = v;
+                                        }
+                                        let rest = &arg[i1 + 1..];
+                                        if let Some(i2) = rest.find(',') {
+                                            if let Ok(v) = barefoc_commander::parse_f32(&rest[..i2]) {
+                                                dwell1_ms = v;
+                                            }
+                                            if let Ok(v) = barefoc_commander::parse_f32(&rest[i2 + 1..]) {
+                                                dur_s = v;
+                                            }
+                                        } else if let Ok(v) = barefoc_commander::parse_f32(rest) {
+                                            dur_s = v;
+                                        }
+                                    } else if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        dwell0_ms = v;
+                                        dwell1_ms = v;
+                                    }
+                                    dwell0_ms = dwell0_ms.clamp(2.0, 1000.0);
+                                    dwell1_ms = dwell1_ms.clamp(2.0, 1000.0);
+                                    dur_s = dur_s.clamp(0.5, 60.0);
+                                    driver.enable();
+                                    use barefoc_core::traits::sensor::Sensor as _;
+                                    use barefoc_core::motor::RotorEstimator as _;
+                                    low_side_adc.init();
+                                    low_side_adc.calibrate_zero_offsets(16);
+                                    sensorless.reset();
+                                    flight.magic = 0x4F52_5447;
+                                    flight.count = 0;
+                                    let v = (voltage_limit * 0.5).min(0.6).max(0.2);
+                                    let mut shadow_i = (0.0f32, 0.0f32);
+                                    encoder.update(clock);
+                                    let mut prev_pos = encoder.get_angle();
+                                    let mut prev_us = barefoc_core::common::time::Clock::now_us(clock);
+                                    let t_start_us = prev_us;
+                                    rprintln!("[PSTEP] dwell={}..{}ms dur={}s v={}mV", dwell0_ms as i32, dwell1_ms as i32, dur_s as i32, (v * 1000.0) as i32);
+                                    let mut ea_last = 0.0f32;
+                                    let mut est_out = barefoc_core::motor::EstimatorOutput {
+                                        electrical_angle: 0.0,
+                                        electrical_velocity: 0.0,
+                                        lock_confidence: 0.0,
+                                        u_dq_injection: (0.0, 0.0),
+                                        fi_id_bias: 0.0,
+                                    };
+                                    let mut step: u32 = 0;
+                                    loop {
+                                        let elapsed_s = barefoc_core::common::time::Clock::now_us(clock).saturating_sub(t_start_us) as f32 * 1.0e-6;
+                                        if elapsed_s > dur_s || step > 4096 {
+                                            break;
+                                        }
+                                        let frac = (elapsed_s / dur_s).clamp(0.0, 1.0);
+                                        let dwell_cur = dwell0_ms + (dwell1_ms - dwell0_ms) * frac;
+                                        let substeps = ((dwell_cur * 20.0) as u32).max(20);
+                                        let ea = barefoc_core::math::normalize_angle(-(step as f32) * (core::f32::consts::TAU / 12.0));
+                                        ea_last = ea;
+                                        let (se, ce) = barefoc_core::math::sincos(ea);
+                                        barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, ce * v, se * v);
+                                        est_out.electrical_angle = ea;
+                                        for _ in 0..substeps {
+                                            if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                                shadow_i = s.i_ab;
+                                            }
+                                            est_out = sensorless.ortega.update((ce * v, se * v), shadow_i, supply_voltage, 50e-6);
+                                        }
+                                        if step % 8 == 0 {
+                                            encoder.update(clock);
+                                            let pos = encoder.get_angle();
+                                            let now = barefoc_core::common::time::Clock::now_us(clock);
+                                            let dt_s = ((now - prev_us) as f32 * 1.0e-6).max(1.0e-4);
+                                            let mut dpos = pos - prev_pos;
+                                            if dpos > core::f32::consts::PI { dpos -= core::f32::consts::TAU; }
+                                            if dpos < -core::f32::consts::PI { dpos += core::f32::consts::TAU; }
+                                            let mt_rpm = (dpos / dt_s) * 30.0 / core::f32::consts::PI;
+                                            prev_pos = pos;
+                                            prev_us = now;
+                                            let mt_el = barefoc_core::math::normalize_angle(pos * pole_pairs).to_degrees() as i32;
+                                            let est_mech = barefoc_core::math::normalize_angle(dir_sign * est_out.electrical_angle).to_degrees() as i32;
+                                            let mut e_err = est_mech - mt_el;
+                                            if e_err > 180 { e_err -= 360; }
+                                            if e_err < -180 { e_err += 360; }
+                                            let diag = sensorless.ortega.diagnostics();
+                                            let est_rpm = (est_out.electrical_velocity * dir_sign / pole_pairs) * 30.0 / core::f32::consts::PI;
+                                            let iq_sh = -se * shadow_i.0 + ce * shadow_i.1;
+                                            let elec_vel_cur = (core::f32::consts::TAU / 12.0) / (dwell_cur * 1.0e-3);
+                                            let ol_rpm_t = (elec_vel_cur / pole_pairs * 30.0 / core::f32::consts::PI) as i32;
+                                            rprintln!("[PSTEP] step={} mt_el={} est_mech={} err={} mt_rpm={} est_rpm={} conf={} act={}uWb res={}mV iq={}mA",
+                                                step, mt_el, est_mech, e_err, mt_rpm as i32, est_rpm as i32,
+                                                (est_out.lock_confidence * 100.0) as i32,
+                                                (diag.active_flux_magnitude_wb * 1.0e6) as i32,
+                                                (diag.voltage_residual_v * 1000.0) as i32,
+                                                (iq_sh * 1000.0) as i32);
+                                            if (flight.count as usize) < 64 {
+                                                let idx = flight.count as usize;
+                                                flight.entries[idx] = OrtegaSnap {
+                                                    est_el: est_out.electrical_angle.to_degrees() as i16,
+                                                    mt_el: mt_el as i16,
+                                                    ol_rpm: ol_rpm_t as i16,
+                                                    est_rpm: est_rpm as i16,
+                                                    mt_rpm: mt_rpm as i16,
+                                                    iq_ma: (iq_sh * 1000.0) as i16,
+                                                    uq_mv: (v * 1000.0) as i16,
+                                                    conf: (est_out.lock_confidence * 100.0) as i16,
+                                                    act_mag_uwb: (diag.active_flux_magnitude_wb * 1.0e6) as i16,
+                                                    mag_conf: (diag.mag_confidence * 1000.0) as i16,
+                                                    vel_conf: (diag.vel_confidence * 1000.0) as i16,
+                                                    resid_mv: (diag.voltage_residual_v * 1000.0) as i16,
+                                                    est_err: e_err as i16,
+                                                    vbus_cv: 0,
+                                                };
+                                                flight.count += 1;
+                                            }
+                                        }
+                                        step += 1;
+                                    }
+                                    // I/f acceleration phase: rotor is already turning
+                                    // (stepped breakaway done); accelerate the field to
+                                    // E100 (700 elec rad/s) where BEMF is observable,
+                                    // observer running in shadow via step_ortega_if.
+                                    {
+                                        let elec_vel_end = (core::f32::consts::TAU / 12.0) / (dwell1_ms * 1.0e-3);
+                                        sensorless.ol_angle = ea_last;
+                                        sensorless.ol_vel = elec_vel_end * dir_sign;
+                                        sensorless.locked = false;
+                                        sensorless.align_ticks = 0;
+                                        // ramp_accel set via C command before `p` (default 50).
+                                        let vmax_if = (voltage_limit * 0.5).min(2.5);
+                                        let mut c_i_if = shadow_i;
+                                        for block in 0..0u32 {
+                                            for _ in 0..20u32 {
+                                                if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                                    c_i_if = s.i_ab;
+                                                }
+                                                est_out = sensorless.step_ortega_if(
+                                                    &mut driver,
+                                                    100.0 * pole_pairs,
+                                                    vmax_if,
+                                                    c_i_if,
+                                                    supply_voltage,
+                                                    50e-6,
+                                                );
+                                            }
+                                            if block % 200 == 0 {
+                                                encoder.update(clock);
+                                                let pos = encoder.get_angle();
+                                                let now = barefoc_core::common::time::Clock::now_us(clock);
+                                                let dt_s = ((now - prev_us) as f32 * 1.0e-6).max(1.0e-4);
+                                                let mut dpos = pos - prev_pos;
+                                                if dpos > core::f32::consts::PI { dpos -= core::f32::consts::TAU; }
+                                                if dpos < -core::f32::consts::PI { dpos += core::f32::consts::TAU; }
+                                                let mt_rpm_if = (dpos / dt_s) * 30.0 / core::f32::consts::PI;
+                                                prev_pos = pos;
+                                                prev_us = now;
+                                                let mt_el_if = barefoc_core::math::normalize_angle(pos * pole_pairs).to_degrees() as i32;
+                                                let est_mech_if = barefoc_core::math::normalize_angle(dir_sign * est_out.electrical_angle).to_degrees() as i32;
+                                                let mut e_err_if = est_mech_if - mt_el_if;
+                                                if e_err_if > 180 { e_err_if -= 360; }
+                                                if e_err_if < -180 { e_err_if += 360; }
+                                                let diag_if = sensorless.ortega.diagnostics();
+                                                let ol_rpm_if = ((sensorless.ol_vel / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
+                                                let est_rpm_if = ((est_out.electrical_velocity / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
+                                                rprintln!("[IF] ol={} est={} mt={} err={} conf={} act={}uWb res={}mV iq={}mA uq={}mV",
+                                                    ol_rpm_if, est_rpm_if, mt_rpm_if as i32, e_err_if,
+                                                    (est_out.lock_confidence * 100.0) as i32,
+                                                    (diag_if.active_flux_magnitude_wb * 1.0e6) as i32,
+                                                    (diag_if.voltage_residual_v * 1000.0) as i32,
+                                                    (sensorless.last_iq * 1000.0) as i32,
+                                                    (sensorless.last_uq * 1000.0) as i32);
+                                                if (flight.count as usize) < 64 {
+                                                    let idx = flight.count as usize;
+                                                    flight.entries[idx] = OrtegaSnap {
+                                                        est_el: sensorless.ol_angle.to_degrees() as i16,
+                                                        mt_el: mt_el_if as i16,
+                                                        ol_rpm: ol_rpm_if as i16,
+                                                        est_rpm: est_rpm_if as i16,
+                                                        mt_rpm: mt_rpm_if as i16,
+                                                        iq_ma: (sensorless.last_iq * 1000.0) as i16,
+                                                        uq_mv: (sensorless.last_uq * 1000.0) as i16,
+                                                        conf: (est_out.lock_confidence * 100.0) as i16,
+                                                        act_mag_uwb: (diag_if.active_flux_magnitude_wb * 1.0e6) as i16,
+                                                        mag_conf: (diag_if.mag_confidence * 1000.0) as i16,
+                                                        vel_conf: (diag_if.vel_confidence * 1000.0) as i16,
+                                                        resid_mv: (diag_if.voltage_residual_v * 1000.0) as i16,
+                                                        est_err: e_err_if as i16,
+                                                        vbus_cv: 0,
+                                                    };
+                                                    flight.count += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Handover: seed locked Ortega from shadow estimate and
+                                    // run closed-loop (diagnostic). vel_integ seeded with the
+                                    // stepped voltage's q-component in the estimated frame.
+                                    {
+                                        let elec_vel_end = (core::f32::consts::TAU / 12.0) / (dwell1_ms * 1.0e-3);
+                                        let mech_target = elec_vel_end / pole_pairs;
+                                        encoder.update(clock);
+                                        let a_now = encoder.get_angle();
+                                        let theta_seed = barefoc_core::math::normalize_angle(
+                                            a_now * pole_pairs * dir_sign - enc_zero_el,
+                                        );
+                                        let omega_seed = est_out.electrical_velocity;
+                                        let ea_handover = barefoc_core::math::normalize_angle(
+                                            theta_seed + dir_sign * 1.047_197_6,
+                                        );
+                                        let (se_ea, ce_ea) = barefoc_core::math::sincos(ea_handover);
+                                        let (se_est, ce_est) = barefoc_core::math::sincos(theta_seed);
+                                        let ua = ce_ea * v;
+                                        let ub = se_ea * v;
+                                        let uq_equiv = -se_est * ua + ce_est * ub;
+                                        let ud_equiv = ce_est * ua + se_est * ub;
+                                        sensorless.ortega.reset(theta_seed, omega_seed);
+                                        sensorless.ol_angle = theta_seed;
+                                        sensorless.ol_vel = omega_seed;
+                                        sensorless.locked = true;
+                                        sensorless.vel_integ = uq_equiv;
+                                        sensorless.iq_integ = uq_equiv;
+                                        sensorless.ud_seed = ud_equiv;
+                                        sensorless.align_ticks = 0;
+                                        rprintln!("[HANDOVER] theta={} omega={} uq_eq={}mV ud_eq={}mV ea_last={} enc_el={} conf={} mech_tgt={}mrad/s",
+                                            theta_seed.to_degrees() as i32,
+                                            omega_seed as i32,
+                                            (uq_equiv * 1000.0) as i32,
+                                            (ud_equiv * 1000.0) as i32,
+                                            ea_handover.to_degrees() as i32,
+                                            barefoc_core::math::normalize_angle(a_now * pole_pairs).to_degrees() as i32,
+                                            (est_out.lock_confidence * 100.0) as i32,
+                                            (mech_target * 1000.0) as i32);
+                                        if (flight.count as usize) < 64 {
+                                            let idx = flight.count as usize;
+                                            flight.entries[idx] = OrtegaSnap {
+                                                est_el: ea_handover.to_degrees() as i16,
+                                                mt_el: theta_seed.to_degrees() as i16,
+                                                ol_rpm: omega_seed as i16,
+                                                est_rpm: barefoc_core::math::normalize_angle(a_now * pole_pairs).to_degrees() as i16,
+                                                mt_rpm: 0,
+                                                iq_ma: (ud_equiv * 1000.0) as i16,
+                                                uq_mv: (uq_equiv * 1000.0) as i16,
+                                                conf: (est_out.lock_confidence * 100.0) as i16,
+                                                act_mag_uwb: 0,
+                                                mag_conf: 0,
+                                                vel_conf: 0,
+                                                resid_mv: 0,
+                                                est_err: 0,
+                                                vbus_cv: 0,
+                                            };
+                                            flight.count += 1;
+                                        }
+                                        let vmax = (voltage_limit * 0.5).min(2.5);
+                                        let mut c_i_ab = shadow_i;
+                                        for block in 0..4000u32 {
+                                            for _ in 0..20u32 {
+                                                if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                                    c_i_ab = s.i_ab;
+                                                }
+                                                est_out = sensorless.step_ortega_if(
+                                                    &mut driver,
+                                                    mech_target * pole_pairs,
+                                                    vmax,
+                                                    c_i_ab,
+                                                    supply_voltage,
+                                                    50e-6,
+                                                );
+                                            }
+                                            if block % 200 == 0 {
+                                                encoder.update(clock);
+                                                let pos = encoder.get_angle();
+                                                let now = barefoc_core::common::time::Clock::now_us(clock);
+                                                let dt_s = ((now - prev_us) as f32 * 1.0e-6).max(1.0e-4);
+                                                let mut dpos = pos - prev_pos;
+                                                if dpos > core::f32::consts::PI { dpos -= core::f32::consts::TAU; }
+                                                if dpos < -core::f32::consts::PI { dpos += core::f32::consts::TAU; }
+                                                let mt_rpm_c = (dpos / dt_s) * 30.0 / core::f32::consts::PI;
+                                                prev_pos = pos;
+                                                prev_us = now;
+                                                let mt_el_c = barefoc_core::math::normalize_angle(pos * pole_pairs).to_degrees() as i32;
+                                                let est_mech_c = barefoc_core::math::normalize_angle(dir_sign * est_out.electrical_angle).to_degrees() as i32;
+                                                let mut e_err_c = est_mech_c - mt_el_c;
+                                                if e_err_c > 180 { e_err_c -= 360; }
+                                                if e_err_c < -180 { e_err_c += 360; }
+                                                let diag_c = sensorless.ortega.diagnostics();
+                                                let ol_rpm_c = ((sensorless.ol_vel / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
+                                                let est_rpm_c = ((est_out.electrical_velocity / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
+                                                rprintln!("[CLOSED] ol={} est={} mt={} err={} conf={} act={}uWb res={}mV iq={}mA uq={}mV locked={}",
+                                                    ol_rpm_c, est_rpm_c, mt_rpm_c as i32, e_err_c,
+                                                    (est_out.lock_confidence * 100.0) as i32,
+                                                    (diag_c.active_flux_magnitude_wb * 1.0e6) as i32,
+                                                    (diag_c.voltage_residual_v * 1000.0) as i32,
+                                                    (sensorless.last_iq * 1000.0) as i32,
+                                                    (sensorless.last_uq * 1000.0) as i32,
+                                                    sensorless.locked as i32);
+                                                if (flight.count as usize) < 64 {
+                                                    let idx = flight.count as usize;
+                                                    flight.entries[idx] = OrtegaSnap {
+                                                        est_el: est_out.electrical_angle.to_degrees() as i16,
+                                                        mt_el: mt_el_c as i16,
+                                                        ol_rpm: ol_rpm_c as i16,
+                                                        est_rpm: est_rpm_c as i16,
+                                                        mt_rpm: mt_rpm_c as i16,
+                                                        iq_ma: (sensorless.last_iq * 1000.0) as i16,
+                                                        uq_mv: (sensorless.last_uq * 1000.0) as i16,
+                                                        conf: (est_out.lock_confidence * 100.0) as i16,
+                                                        act_mag_uwb: (diag_c.active_flux_magnitude_wb * 1.0e6) as i16,
+                                                        mag_conf: (diag_c.mag_confidence * 1000.0) as i16,
+                                                        vel_conf: (diag_c.vel_confidence * 1000.0) as i16,
+                                                        resid_mv: (diag_c.voltage_residual_v * 1000.0) as i16,
+                                                        est_err: e_err_c as i16,
+                                                        vbus_cv: 0,
+                                                    };
+                                                    flight.count += 1;
+                                                }
+                                            }
+                                        }
+                                        rprintln!("[CLOSED] done locked={} conf={}", sensorless.locked as i32, (est_out.lock_confidence * 100.0) as i32);
+                                    }
+                                    driver.disable();
+                                    rprintln!("[PSTEP] done");
+                                }
                                 b'E' => {
                                     let (vel_s, dur_s) = match arg.find(',') {
                                         Some(idx) => (&arg[..idx], barefoc_commander::parse_f32(&arg[idx + 1..]).unwrap_or(0.0)),
@@ -345,7 +1067,44 @@ macro_rules! assemble_motor_channels {
                                             driver.set_pwm(0.0, 0.0, 0.0);
                                             low_side_adc.init();
                                             low_side_adc.calibrate_zero_offsets(16);
+                                            // Measure the sign between the drive's
+                                            // alpha->beta rotation and the encoder's
+                                            // mechanical direction. Swapped phases or
+                                            // a reversed encoder otherwise make a
+                                            // positive E<vel> drive the rotor backwards.
+                                            if dir_sign_auto {
+                                                use barefoc_core::traits::sensor::Sensor as _;
+                                                let va = (voltage_limit * 0.5).min(0.8);
+                                                barefoc_core::motor::drive_alpha_beta_voltage(
+                                                    &mut driver, va, 0.0,
+                                                );
+                                                embassy_time::Timer::after_millis(250).await;
+                                                encoder.update(clock);
+                                                let a0 = encoder.get_angle();
+                                                barefoc_core::motor::drive_alpha_beta_voltage(
+                                                    &mut driver, 0.0, va,
+                                                );
+                                                embassy_time::Timer::after_millis(250).await;
+                                                encoder.update(clock);
+                                                let a1 = encoder.get_angle();
+                                                let mut da = a1 - a0;
+                                                if da > core::f32::consts::PI {
+                                                    da -= core::f32::consts::TAU;
+                                                } else if da < -core::f32::consts::PI {
+                                                    da += core::f32::consts::TAU;
+                                                }
+                                                dir_sign = if da >= 0.0 { 1.0 } else { -1.0 };
+                                                sensorless.set_direction_sign(dir_sign);
+                                                rprintln!(
+                                                    "[CMD] dir_sign={} da={}deg",
+                                                    dir_sign as i32,
+                                                    da.to_degrees() as i32
+                                                );
+                                            }
                                             sensorless.reset();
+                                            sensorless.align_ticks = 40_000; // 2 s at 20 kHz: let a geared/cogging rotor settle onto the field
+                                            wait_misses = 0;
+                                            enc_prev_us = 0;
                                             flight.magic = 0x4F52_5447;
                                             flight.count = 0;
                                             armed = true;
@@ -386,11 +1145,42 @@ macro_rules! assemble_motor_channels {
                         u_dq_injection: (0.0, 0.0),
                         fi_id_bias: 0.0,
                     };
+                    // Encoder update at 100 Hz: keeps full-rotation tracking and
+                    // velocity valid at high mech speed without loading every
+                    // FOC tick with an SPI transaction. Delta over ~10 ms at
+                    // 100 rad/s mech is ~1 rad < pi, so no aliasing.
+                    if tick % 10 == 0 {
+                        use barefoc_core::traits::sensor::Sensor as _;
+                        encoder.update(clock);
+                        let now_us = barefoc_core::common::time::Clock::now_us(clock);
+                        let pos = encoder.get_angle();
+                        if enc_prev_us != 0 && now_us > enc_prev_us {
+                            let dt_s = (now_us - enc_prev_us) as f32 * 1.0e-6;
+                            let mut dpos = pos - prev_mot_pos;
+                            if dpos > core::f32::consts::PI {
+                                dpos -= core::f32::consts::TAU;
+                            } else if dpos < -core::f32::consts::PI {
+                                dpos += core::f32::consts::TAU;
+                            }
+                            mot_vel = mot_vel * 0.92 + (dpos / dt_s) * 0.08;
+                        }
+                        enc_prev_us = now_us;
+                        prev_mot_pos = pos;
+                    }
                     for _ in 0..20u32 {
                         if let Some(s) = low_side_adc.wait_sample(20_000) {
                             last_i_ab = s.i_ab;
                             last_i_abc = s.i_abc;
+                            last_bemf = (s.ph_float_v, s.common_v, s.i_float_a);
+                            last_ph_v = s.ph_v;
+                            last_vbus = s.v_bus;
+                        } else {
+                            wait_misses += 1;
                         }
+                        // NOTE: measured phase voltages are only valid once the regular
+                        // frame is sampled during the active vector (not V7 all-high).
+                        // Until then, drive the observer from the commanded u_ab.
+                        let _ = last_ph_v;
                         last_est = sensorless.step_ortega_if(
                             &mut driver,
                             target_elec_vel,
@@ -399,30 +1189,50 @@ macro_rules! assemble_motor_channels {
                             supply_voltage,
                             50e-6,
                         );
+                        // BEMF ZC is invalid inside SVPWM (no floating phase); only
+                        // feed it when explicitly enabled for bench A/B testing.
+                        if sensorless.ortega.config().bemf_svpwm_enabled {
+                            sensorless.ortega.step_bemf(
+                                barefoc_core::common::time::Clock::now_us(clock) as u64,
+                                last_bemf.0,
+                                last_bemf.1,
+                                last_bemf.2,
+                            );
+                        }
                     }
 
                     if tick % 200 == 0 {
                         use barefoc_core::traits::sensor::Sensor as _;
-                        encoder.update(clock);
-                        let mot_pos = encoder.get_angle();
-                        let mut dpos = mot_pos - prev_mot_pos;
-                        if dpos > core::f32::consts::PI {
-                            dpos -= core::f32::consts::TAU;
-                        } else if dpos < -core::f32::consts::PI {
-                            dpos += core::f32::consts::TAU;
-                        }
-                        prev_mot_pos = mot_pos;
-                        mot_vel = mot_vel * 0.5 + (dpos / 0.2) * 0.5;
+                        // mot_pos/mot_vel already updated per-tick above.
+                        let mot_pos = prev_mot_pos;
                         let mt_el_deg = barefoc_core::math::normalize_angle(mot_pos * pole_pairs).to_degrees() as i32;
                         let est_el_deg = barefoc_core::math::normalize_angle(last_est.electrical_angle).to_degrees() as i32;
                         let rpm_k = 30.0 / core::f32::consts::PI;
-                        let ol_rpm_i = ((sensorless.ol_vel / pole_pairs) * rpm_k) as i32;
-                        let est_rpm_i = ((last_est.electrical_velocity / pole_pairs) * rpm_k) as i32;
+                        let ol_rpm_i = ((sensorless.ol_vel / pole_pairs) * dir_sign * rpm_k) as i32;
+                        let est_rpm_i = ((last_est.electrical_velocity / pole_pairs) * dir_sign * rpm_k) as i32;
                         let mt_rpm_i = (mot_vel * rpm_k) as i32;
                         let iq_ma_i = (sensorless.last_iq * 1000.0) as i32;
                         let uq_mv_i = (sensorless.last_uq * 1000.0) as i32;
                         let conf_i = (last_est.lock_confidence * 100.0) as i32;
-                        if (flight.count as usize) < 24 {
+                        let diag = sensorless.ortega.diagnostics();
+                        let act_mag_uwb_i = (diag.active_flux_magnitude_wb * 1.0e6) as i32;
+                        let mag_conf_i = (diag.mag_confidence * 1000.0) as i32;
+                        let vel_conf_i = (diag.vel_confidence * 1000.0) as i32;
+                        let resid_mv_i = (diag.voltage_residual_v * 1000.0) as i32;
+                        // Mechanical-equivalent estimated angle: observer works in
+                        // the drive electrical frame (inverted when dir_sign=-1),
+                        // encoder mt_el is mechanical-frame. Compare like-for-like.
+                        let est_mech_deg = barefoc_core::math::normalize_angle(
+                            dir_sign * last_est.electrical_angle,
+                        )
+                        .to_degrees() as i32;
+                        let mut est_err_deg = est_mech_deg - mt_el_deg;
+                        if est_err_deg > 180 {
+                            est_err_deg -= 360;
+                        } else if est_err_deg < -180 {
+                            est_err_deg += 360;
+                        }
+                        if (flight.count as usize) < 64 {
                             let idx = flight.count as usize;
                             flight.entries[idx] = OrtegaSnap {
                                 est_el: est_el_deg as i16,
@@ -433,11 +1243,17 @@ macro_rules! assemble_motor_channels {
                                 iq_ma: iq_ma_i as i16,
                                 uq_mv: uq_mv_i as i16,
                                 conf: conf_i as i16,
+                                act_mag_uwb: act_mag_uwb_i as i16,
+                                mag_conf: mag_conf_i as i16,
+                                vel_conf: vel_conf_i as i16,
+                                resid_mv: resid_mv_i as i16,
+                                est_err: est_err_deg as i16,
+                                vbus_cv: (last_vbus * 100.0) as i16,
                             };
                             flight.count += 1;
                         }
                         rprintln!(
-                            "[ORTEGA] est_el={} mt_el={} | ol_rpm={} est_rpm={} mt_rpm={} | i=({},{},{})mA id={} iq={} uq={}mV conf={}",
+                            "[ORTEGA] est_el={} mt_el={} | ol_rpm={} est_rpm={} mt_rpm={} | i=({},{},{})mA id={} iq={} uq={}mV conf={} | act={}uWb mag={} vel={} res={}mV | bemf_sec={} zc={} err={} gate={} | est_err={} miss={} vbus={}mV",
                             est_el_deg,
                             mt_el_deg,
                             ol_rpm_i,
@@ -450,6 +1266,17 @@ macro_rules! assemble_motor_channels {
                             iq_ma_i,
                             uq_mv_i,
                             conf_i,
+                            act_mag_uwb_i,
+                            mag_conf_i,
+                            vel_conf_i,
+                            resid_mv_i,
+                            diag.bemf_sector_angle_rad.to_degrees() as i32,
+                            diag.bemf_zc_count as i32,
+                            diag.bemf_angle_error_rad.to_degrees() as i32,
+                            diag.bemf_gate_ok as i32,
+                            est_err_deg,
+                            wait_misses as i32,
+                            (last_vbus * 1000.0) as i32,
                         );
                     }
                 } else {

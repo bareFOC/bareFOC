@@ -3,7 +3,8 @@
 #![allow(dead_code)]
 
 #[cfg(mcu_stm32h503cb)]
-use barefoc_core::traits::{BootloaderHandoff, Watchdog};
+use bareboot_helper::BootloaderHandoff;
+use barefoc_core::traits::Watchdog;
 #[cfg(mcu_stm32h503cb)]
 use barefoc_multibus::MultiBusTarget;
 use embedded_hal::digital::OutputPin;
@@ -79,6 +80,15 @@ pub fn watchdog_clear_boot_guard() {
 pub fn bootloader_set_active_bus(bus_type: u8, node_id: u8) {
     let mut boot = barefoc_stm32::stm32h5::Stm32H5Bootloader::new();
     boot.set_active_bus(bus_type, node_id);
+}
+
+/// Transport-agnostic BareBoot helper configured for this board's
+/// bootloader layout. Feed inbound frames from whichever transport the
+/// app runs (I2C/I3C/UART/CAN/USB decoders are all on the helper), then
+/// `helper.enter(&mut Stm32H5Bootloader::new())` to hand off.
+#[cfg(mcu_stm32h503cb)]
+pub fn bareboot_helper() -> bareboot_helper::BareBootHelper {
+    bareboot_helper::BareBootHelper::new(barefoc_stm32::bootloader::default_target())
 }
 
 /// Poll a host bus target through the hardware-agnostic [`MultiBusTarget`]

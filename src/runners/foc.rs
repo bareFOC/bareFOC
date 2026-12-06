@@ -129,8 +129,8 @@ mod dc_only {
     use crate::bsp::{N_MOTORS, N_SENSORS};
     use crate::runners::board::{
         build_dynamic_transmission, clamp_coupling_mask, derive_uid_node_id,
-        read_internal_temperature, read_soft_reset_mailbox, write_soft_reset_mailbox, DCMotorType,
-        DcCurrentSense, DcSensor, EmbassyClock, MotorSensorType, SoftResetMailbox, Stm32AdcPin,
+        read_internal_temperature, read_soft_reset_mailbox, DCMotorType,
+        DcCurrentSense, DcSensor, EmbassyClock, MotorSensorType, Stm32AdcPin,
         ACTIVE_NODE_ID, BOOT_GUARD_CLEARED, CLOCK, GLOBAL_ADC, GLOBAL_STORAGE, HOST_BUS_LAST_MS,
         HOST_BUS_SEEN, I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE, RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED,
         SHARED_CONTROL_TABLE, SHARED_DC, TMAG_DETECTED,
@@ -1735,12 +1735,18 @@ mod dc_only {
                         m.disable();
                     }
                     let active_node_id = table.node_id();
-                    let mb = SoftResetMailbox::new(active_node_id, 1);
-                    write_soft_reset_mailbox(&mb);
                     crate::hal::watchdog_clear_boot_guard();
-                    barefoc_stm32::bootloader::enter_bareboot(
-                        barefoc_stm32::bootloader::default_target(),
-                    );
+                    // Transport-agnostic helper entry (mailbox written by
+                    // the handoff with the protocol bus encoding).
+                    let mut helper = crate::hal::bareboot_helper();
+                    #[cfg(bus_i3c)]
+                    let bus_type = bareboot_helper::BUS_TYPE_I3C;
+                    #[cfg(bus_i2c)]
+                    let bus_type = bareboot_helper::BUS_TYPE_I2C;
+                    #[cfg(not(any(bus_i2c, bus_i3c)))]
+                    let bus_type = 0;
+                    helper.set_active_bus(bus_type, active_node_id);
+                    helper.enter(&mut barefoc_stm32::stm32h5::Stm32H5Bootloader::new());
                 }
             });
 

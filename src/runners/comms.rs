@@ -28,7 +28,7 @@ use embassy_time::Timer;
 use rtt_target::rprintln;
 
 use super::board::{
-    clamp_coupling_mask, write_soft_reset_mailbox, SharedServoState, SoftResetMailbox,
+    clamp_coupling_mask, SharedServoState,
     ACTIVE_NODE_ID, HOST_BUS_LAST_MS, HOST_BUS_SEEN, I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE,
     RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED, SCAN_RESULTS_DIRTY, SCAN_SENSORS_REQUESTED,
     SENSOR_PROXY_REQUESTED, SENSOR_PROXY_RESULT_DIRTY, SHARED_CONTROL_TABLE, SHARED_DC,
@@ -57,11 +57,17 @@ fn bootloader_write_hook(frame: &[u8]) {
                 ACTIVE_NODE_ID.load(Ordering::Relaxed)
             }
         };
-        let mb = SoftResetMailbox::new(active_node_id, 1);
-        write_soft_reset_mailbox(&mb);
         crate::hal::watchdog_clear_boot_guard();
         #[cfg(has_bootloader)]
-        barefoc_stm32::bootloader::enter_bareboot(barefoc_stm32::bootloader::default_target());
+        {
+            // Transport-agnostic helper: records the active bus on the
+            // handoff (mailbox written by enter_bareboot itself), then
+            // disarms + resets. No pre-written mailbox here — the helper
+            // is the single writer, with the protocol bus encoding.
+            let mut helper = crate::hal::bareboot_helper();
+            helper.set_active_bus(bareboot_helper::BUS_TYPE_I2C, active_node_id);
+            helper.enter(&mut barefoc_stm32::stm32h5::Stm32H5Bootloader::new());
+        }
     } else if (frame.len() >= 2
         && u16::from(frame[0]) == REG_SAVE_CONFIG_MULTIBUS
         && frame[1] == CMD_SAVE_CONFIG)

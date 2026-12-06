@@ -7,7 +7,7 @@ use barefoc_core::control_table::{
 };
 use barefoc_drivers::comms::RegisterBridge;
 use barefoc_multibus::profile::{
-    multi_motor_profile, refresh_telemetry_multi, register_save_config_hook,
+    multi_motor_profile_into, refresh_telemetry_multi, register_save_config_hook,
     register_sensor_map_hook, reg_offset, sync_rw_from_bridge_multi, MultiMotorState,
 };
 use barefoc_multibus::table::HookResult;
@@ -247,6 +247,7 @@ static mut I2C_TARGET_STORE: core::mem::MaybeUninit<I2cTargetType> = core::mem::
 type TargetMap =
     barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192>;
 
+
 #[cfg(bus_i3c)]
 fn with_i3c2_target<R>(f: impl FnOnce(&mut TargetType) -> R) -> R {
     interrupt::I3C2_EV.disable();
@@ -338,16 +339,21 @@ fn sync_telemetry_into_target(map: &mut TargetMap) {
     refresh_telemetry_multi(map);
 }
 
+/// Fill `multibus_map` in place (typically a static placement). The
+/// by-value-returning form overflows small SRAM stacks: the multi-KiB
+/// `RegMap` return copy in this call chain dipped below the Embassy task
+/// pool and corrupted its claim state during cold boot.
 #[inline(never)]
-pub fn build_multibus_map(
+pub fn build_multibus_map_into(
+    multibus_map: &mut barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192>,
     initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
-) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192> {
+) {
     let bridge_motors: [SharedServoState; N_MOTORS] =
         core::array::from_fn(|i| SharedServoState(initial_motors[i]));
-    let mut multibus_map = multi_motor_profile(bridge_motors);
+    multi_motor_profile_into(multibus_map, bridge_motors);
 
-    let _ = register_save_config_hook(&mut multibus_map, multibus_save_config_hook);
-    let _ = register_coupling_mask_hook(&mut multibus_map, coupling_mask_hook);
+    let _ = register_save_config_hook(multibus_map, multibus_save_config_hook);
+    let _ = register_coupling_mask_hook(multibus_map, coupling_mask_hook);
 
     let (boot_coupling, boot_smap) = SHARED_DC.lock(|dc| {
         let s = dc.borrow();
@@ -367,12 +373,12 @@ pub fn build_multibus_map(
         }
     }
     barefoc_multibus::seed_kinematics_boot_state(
-        &mut multibus_map,
+        multibus_map,
         boot_coupling,
         &boot_smap,
         &slot_masks,
     );
-    let _ = register_sensor_map_hook(&mut multibus_map, sensor_map_hook);
+    let _ = register_sensor_map_hook(multibus_map, sensor_map_hook);
 
     const OFF_CMD_SCAN: u16 = barefoc_drivers::comms::registers::RegisterId::CmdScanSensors.aligned_offset();
     const OFF_PROXY_CMD: u16 = barefoc_drivers::comms::registers::RegisterId::SensorProxyCmd.aligned_offset();
@@ -391,8 +397,18 @@ pub fn build_multibus_map(
             let _ = multibus_map.set(oa, &[table.read_u8(REG_SENSOR0_BUS_ADDR + i)]);
         }
     });
+}
 
-    multibus_map
+/// By-value wrapper kept for the I3C target path (`init_i3c_target`).
+#[inline(never)]
+pub fn build_multibus_map(
+    initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
+) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192> {
+    let bridge_motors: [SharedServoState; N_MOTORS] =
+        core::array::from_fn(|i| SharedServoState(initial_motors[i]));
+    let mut map = barefoc_multibus::table::RegMap::new(MultiMotorState::new(bridge_motors));
+    build_multibus_map_into(&mut map, initial_motors);
+    map
 }
 
 #[cfg(bus_i3c)]
@@ -531,15 +547,47 @@ fn reset_i2c2(full_rcc_reset: bool) {
 }
 
 #[cfg(bus_i2c)]
+#[inline(never)]
 pub fn init_i2c_target(
     target_node_id: u8,
     i2c: embassy_stm32::i2c::I2c<'static, embassy_stm32::mode::Blocking, embassy_stm32::i2c::Master>,
     initial_motors: [barefoc_core::kinematics::SharedServoState; N_MOTORS],
 ) {
-    let server = RegServer::new(build_multibus_map(&initial_motors));
-    let Ok(mut target) = Stm32I2cTarget::new(i2c, target_node_id, server) else {
-        return;
-    };
+    // Build map + target in place in statics. The by-value RegMap chain
+    // (build_multibus_map -> RegServer::new -> Stm32I2cTarget::new)
+    // materialized multi-KiB stack temporaries whose copy loop dipped
+    // below SP into .bss, corrupting the Embassy task pool (observed
+    // spawn-claim panic during cold boot).
+    // Build the map in a stack placement (single map-sized slot in this
+    // shallow frame), then move it into the target below. A static
+    // scratch copy would raise .bss by the map size and push the task
+    // pool/statics into the init stack-dip zone.
+    let mut map_store = core::mem::MaybeUninit::<TargetMap>::uninit();
+    let map_ptr = map_store.as_mut_ptr();
+    build_multibus_map_into(unsafe { &mut *map_ptr }, &initial_motors);
+
+    finish_i2c_target_in_store(i2c, target_node_id, map_ptr);
+    I2C_TARGET_READY.store(true, Ordering::Release);
+    arm_i2c2_irqs();
+}
+
+/// Move the built map into an `I2cTargetType` and store it in
+/// `I2C_TARGET_STORE`. Separate `#[inline(never)]` frame so its
+/// map-sized temporary does not nest inside `init_i2c_target`'s frame
+/// (nested multi-KiB temporaries dipped below SP into `.bss`).
+#[cfg(bus_i2c)]
+#[inline(never)]
+fn finish_i2c_target_in_store(
+    i2c: embassy_stm32::i2c::I2c<'static, embassy_stm32::mode::Blocking, embassy_stm32::i2c::Master>,
+    target_node_id: u8,
+    map_ptr: *mut TargetMap,
+) {
+    // SAFETY: map_ptr is initialized by the caller and not used afterwards.
+    let server = RegServer::new(unsafe { core::ptr::read(map_ptr) });
+    // Never fail silently: a dropped target leaves a dead bus with IRQs armed
+    // (production lockout). Panic routes to failsafe recovery -> BareBoot.
+    let mut target =
+        Stm32I2cTarget::new(i2c, target_node_id, server).expect("I2C Target binding failed");
     target.enable_bootloader(barefoc_stm32::bootloader::default_target());
     target.set_write_frame_hook(Some(bootloader_write_hook));
     sync_telemetry_into_target(target.server_mut().map_mut());
@@ -549,8 +597,6 @@ pub fn init_i2c_target(
     unsafe {
         (*core::ptr::addr_of_mut!(I2C_TARGET_STORE)).write(target);
     }
-    I2C_TARGET_READY.store(true, Ordering::Release);
-    arm_i2c2_irqs();
 }
 
 /// Service I2C2 event/error activity from hardware ISR context (`I2C2_EV`/`I2C2_ER`).

@@ -44,7 +44,7 @@ BAREFOC_BOARD=examples/microspora/barefoc.cfg \
   cargo build --release --target thumbv7em-none-eabihf --features stm32g4
 ```
 
-### FishyServo (`STM32H503`, MIPI I3C)
+### FishyServo (`STM32H503`, Native I2C)
 ```bash
 BAREFOC_BOARD=examples/fishyservo/barefoc.cfg \
   cargo build --release --target thumbv8m.main-none-eabihf --features stm32h5

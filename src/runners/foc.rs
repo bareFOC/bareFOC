@@ -141,6 +141,12 @@ mod dc_only {
         core::mem::MaybeUninit::uninit();
     static mut MOTORS_STORE: core::mem::MaybeUninit<[DCMotorType; N_MOTORS]> =
         core::mem::MaybeUninit::uninit();
+    // Sensors are built directly into this static (never a stack array):
+    // the init call chain otherwise overflows the 32 KiB SRAM stack into
+    // .bss, corrupting SENSOR_I2C_BUS (observed HardFault in embassy
+    // master_write with info==NULL during first TMAG probe).
+    static mut SENSOR_STORE: core::mem::MaybeUninit<[Option<MotorSensorType>; N_SENSORS]> =
+        core::mem::MaybeUninit::uninit();
     static mut ASSEMBLY_STORE: core::mem::MaybeUninit<ActuatorAssembly<N_MOTORS, N_SENSORS>> =
         core::mem::MaybeUninit::uninit();
     static mut COMMANDER_STORE: core::mem::MaybeUninit<CommanderNAxis<N_MOTORS, EmbassyClock>> =
@@ -268,7 +274,6 @@ mod dc_only {
             boot_table.set_node_id(uid_id);
             uid_id
         };
-        rprintln!("NodeId=0x{:02X}", active_node_id);
         ACTIVE_NODE_ID.store(active_node_id, Ordering::Relaxed);
 
         let blank_corrupt_nvm = (boot_table.hardware_error_status() & error_flags::FLASH_CORRUPT)
@@ -278,10 +283,8 @@ mod dc_only {
             if storage.save_config_v2(&boot_table, &boot_kin).is_ok() {
                 if blank_corrupt_nvm {
                     boot_table.clear_error_flag(error_flags::FLASH_CORRUPT);
-                    rprintln!("Sector 15 init");
                 }
                 if persist_node_id {
-                    rprintln!("Persisted node 0x{:02X}", active_node_id);
                 }
             }
         }
@@ -403,7 +406,12 @@ mod dc_only {
 
         let adc1 = Adc::new_blocking(vbus_adc.adc, embassy_stm32::adc::Config::default());
         GLOBAL_ADC.lock(|cell| {
-            *cell.borrow_mut() = Some(adc1);
+            // Non-panicking assign: if the RefCell is somehow already
+            // borrowed at first init (observed on hardware), proceed without
+            // ADC (reads degrade to 0) instead of panic-resetting.
+            if let Ok(mut cell) = cell.try_borrow_mut() {
+                *cell = Some(adc1);
+            }
         });
 
         let vsens_pin = Stm32AdcPin::new(
@@ -463,23 +471,39 @@ mod dc_only {
             &*ptr
         };
 
-        let mut slot_sensors: [Option<MotorSensorType>; N_SENSORS] =
-            SHARED_CONTROL_TABLE.lock(|ct| {
-                let table = ct.borrow();
-                core::array::from_fn(|slot_idx| {
-                    let sensor = DcSensor::build_from_control_table(
-                        slot_idx,
-                        &table,
-                        Some(crate::hal::SharedI2cDevice::new(shared_i2c)),
-                        None,
+        // Build sensors directly into SENSOR_STORE (static) — a stack array
+        // here overflows into .bss (see SENSOR_STORE declaration).
+        // SAFETY: SENSOR_STORE is written exactly once below, before any read.
+        let slot_sensors_ptr =
+            unsafe { (*core::ptr::addr_of_mut!(SENSOR_STORE)).as_mut_ptr() };
+        SHARED_CONTROL_TABLE.lock(|ct| {
+            let table = ct.borrow();
+            for slot_idx in 0..N_SENSORS {
+                let sensor = DcSensor::build_from_control_table(
+                    slot_idx,
+                    &table,
+                    Some(crate::hal::SharedI2cDevice::new(shared_i2c)),
+                    None,
+                );
+                let opt = if matches!(sensor, DcSensor::Fallback(_)) {
+                    None
+                } else {
+                    Some(sensor)
+                };
+                // SAFETY: slot_sensors_ptr points at SENSOR_STORE element
+                // slot_idx, written exactly once here before any read.
+                unsafe {
+                    core::ptr::write(
+                        slot_sensors_ptr.cast::<Option<MotorSensorType>>().add(slot_idx),
+                        opt,
                     );
-                    if matches!(sensor, DcSensor::Fallback(_)) {
-                        None
-                    } else {
-                        Some(sensor)
-                    }
-                })
-            });
+                }
+            }
+        });
+        let slot_sensors: &mut [Option<MotorSensorType>; N_SENSORS] = unsafe {
+            // SAFETY: all elements initialized by the loop above.
+            &mut *slot_sensors_ptr
+        };
         let detected_count = slot_sensors.iter().filter(|s| s.is_some()).count();
         TMAG_DETECTED.store(detected_count > 0, Ordering::Relaxed);
 
@@ -487,7 +511,11 @@ mod dc_only {
         let mut has_sensor = false;
         let mut drivers_opt = drivers.map(Some);
 
-        let motors_arr: [DCMotorType; N_MOTORS] = core::array::from_fn(|i| {
+        // Build motors directly into MOTORS_STORE (static) — a stack array
+        // plus the final copy would overflow the 32 KiB SRAM stack.
+        // SAFETY: MOTORS_STORE is written exactly once per element below.
+        let motors_ptr = unsafe { (*core::ptr::addr_of_mut!(MOTORS_STORE)).as_mut_ptr() };
+        for i in 0..N_MOTORS {
             let slot = sensor_map.get(i).copied().unwrap_or(i as u8) as usize;
             let (sensor, mot_has_sensor) = if slot < N_SENSORS {
                 if let Some(s) = slot_sensors[slot].take() {
@@ -530,8 +558,14 @@ mod dc_only {
             let ang = mot.shaft_angle();
             mot.target = ang;
             mot.disable();
-            mot
-        });
+            // SAFETY: motors_ptr element i is written exactly once here.
+            unsafe {
+                core::ptr::write(motors_ptr.cast::<DCMotorType>().add(i), mot);
+            }
+        }
+        let motors_arr: &'static mut [DCMotorType; N_MOTORS] =
+            // SAFETY: all elements initialized by the loop above.
+            unsafe { &mut *motors_ptr };
 
         SHARED_DC.lock(|dc| {
             let mut dc = dc.borrow_mut();
@@ -556,11 +590,8 @@ mod dc_only {
         let elapsed_ms = boot_start.elapsed().as_millis() as u32;
         rprintln!("Boot: {}m {}ms", N_MOTORS, elapsed_ms);
 
-        let motors_ref = unsafe {
-            let ptr = (*core::ptr::addr_of_mut!(MOTORS_STORE)).as_mut_ptr();
-            ptr.write(motors_arr);
-            &mut *ptr
-        };
+        // motors_arr already points into MOTORS_STORE (built in place above).
+        let motors_ref = motors_arr;
         (motors_ref, i2c1_bus, has_sensor, vsens_pin)
     }
 
@@ -766,6 +797,7 @@ mod dc_only {
                     ja.pid_p = kin.outer_pid_alpha[0];
                     ja.pid_i = kin.outer_pid_alpha[1];
                     ja.pid_d = kin.outer_pid_alpha[2];
+                    ja.max_vel = kin.outer_pid_alpha[3];
                 }
                 if let Some(jb) = assembly.joints.get_mut(jb_idx) {
                     jb.gear_ratio = kin.gear_ratio;
@@ -773,6 +805,7 @@ mod dc_only {
                     jb.pid_p = kin.outer_pid_beta[0];
                     jb.pid_i = kin.outer_pid_beta[1];
                     jb.pid_d = kin.outer_pid_beta[2];
+                    jb.max_vel = kin.outer_pid_beta[3];
                 }
             }
 
@@ -1292,6 +1325,14 @@ mod dc_only {
                     } else {
                         raw_target
                     };
+                    #[cfg(has_dc)]
+                    if motor_states[ia].controller_mode == 2 {
+                        assembly.joint_deadband = 0.04;
+                        assembly.stiction_ff = 3.2;
+                    } else {
+                        assembly.joint_deadband = 0.0;
+                        assembly.stiction_ff = 0.0;
+                    }
                     assembly.set_joint_target(ia, clamped[0]);
                     assembly.set_joint_target(ib, clamped[1]);
                     assembly.set_2dof_joint_angles(ia, ib, last_2dof_angles, last_2dof_vel);
@@ -1509,7 +1550,8 @@ mod dc_only {
                 let cur_ma = lpf_currents[i].update(raw_ma, &CLOCK);
                 let stat = motors[i].motor_status as u8;
 
-                if cur_ma > 600.0 && motors[i].enabled != 0 {
+                let oc_trip_ma = (motor_states[i].current_limit * 1000.0).max(600.0);
+                if cur_ma > oc_trip_ma && motors[i].enabled != 0 {
                     rprintln!("OC trip m{}: {}mA", i, cur_ma as i32);
                     motors[i].disable();
                     SHARED_DC.lock(|dc| {

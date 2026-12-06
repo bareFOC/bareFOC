@@ -116,9 +116,15 @@ impl AdcPin for Stm32AdcPin {
         let mut sum: u32 = 0;
         const SAMPLES: u32 = 8;
         GLOBAL_ADC.lock(|cell| {
-            if let Some(ref mut adc) = *cell.borrow_mut() {
-                for _ in 0..SAMPLES {
-                    sum += self.pin.read_blocking(adc, self.sample_time) as u32;
+            // Non-panicking borrow: a contention/corruption here must never
+            // panic-reset the app during init (observed on hardware: plain
+            // borrow_mut at first assign panicked -> failsafe -> bootloader
+            // loop). Degrade to a zero reading instead.
+            if let Ok(mut cell) = cell.try_borrow_mut() {
+                if let Some(ref mut adc) = *cell {
+                    for _ in 0..SAMPLES {
+                        sum += self.pin.read_blocking(adc, self.sample_time) as u32;
+                    }
                 }
             }
         });
@@ -131,10 +137,12 @@ pub fn read_internal_temperature() -> f32 {
     let mut sum: u32 = 0;
     const SAMPLES: u32 = 4;
     GLOBAL_ADC.lock(|cell| {
-        if let Some(ref mut adc) = *cell.borrow_mut() {
-            let mut temp_ch = adc.enable_temperature();
-            for _ in 0..SAMPLES {
-                sum += adc.blocking_read(&mut temp_ch, SampleTime::Cycles65) as u32;
+        if let Ok(mut cell) = cell.try_borrow_mut() {
+            if let Some(ref mut adc) = *cell {
+                let mut temp_ch = adc.enable_temperature();
+                for _ in 0..SAMPLES {
+                    sum += adc.blocking_read(&mut temp_ch, SampleTime::Cycles65) as u32;
+                }
             }
         }
     });

@@ -605,6 +605,18 @@ mod dc_only {
         mut uart: Option<Uart<'static, Blocking>>,
         mut vsens_pin: Stm32AdcPin,
     ) {
+        // Lockout-recovery test hooks (never enabled in production builds):
+        // panic here exercises panic -> failsafe -> BareBoot; hang here
+        // exercises IWDG -> boot-loop guard -> BareBoot listening.
+        #[cfg(feature = "test-crash")]
+        panic!("test-crash: deliberate panic for lockout recovery verification");
+        #[cfg(feature = "test-hang")]
+        {
+            cortex_m::interrupt::disable();
+            loop {
+                core::hint::spin_loop();
+            }
+        }
         let mut indicators = crate::bsp::embassy_bsp::take_status_indicators!(leds);
         indicators.init_power_on();
         TMAG_DETECTED.store(has_sensor, Ordering::Relaxed);

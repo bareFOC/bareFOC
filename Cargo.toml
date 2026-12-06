@@ -46,6 +46,10 @@ bare-bsp = { path = "../bare-bsp", features = ["foc"] }
 
 [features]
 default = []
+# Lockout-recovery verification hooks (never enable in production):
+# panic / hang at motor_task entry to prove failsafe + IWDG fallback.
+test-crash = []
+test-hang = []
 stm32h5 = [
     "embassy-stm32/stm32h503kb",
     "barefoc-stm32/stm32h5",

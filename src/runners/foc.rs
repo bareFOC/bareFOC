@@ -122,8 +122,9 @@ mod dc_only {
     #[cfg(kinematics_2dof)]
     use barefoc_core::motor::dc::commissioning::apply_calib2d_result;
     use barefoc_core::motor::dc::commissioning::{
-        enter_calibration_probe, restore_calibration_probe, step_supervisor, DcCalibSavedMode,
-        DcProbeLimits, DcSupervisorState,
+        classify_dc_calib_command, enter_calibration_probe, plan_dc_calibration_probe,
+        restore_calibration_probe, step_supervisor, DcCalibCommandAction, DcCalibSavedMode,
+        DcFreedriveTravel, DcProbeLimits, DcSupervisorState,
     };
     use barefoc_core::motor::dc::{DCMotor, DummyCurrentSense, DummySensor};
     use barefoc_core::motor::enums::{MotionControlType, TorqueControlType};
@@ -688,9 +689,7 @@ mod dc_only {
             controller_mode: 0,
         }; 2];
         #[cfg(kinematics_2dof)]
-        let mut calib2d_m_min = [0.0f32; 2];
-        #[cfg(kinematics_2dof)]
-        let mut calib2d_m_max = [0.0f32; 2];
+        let mut calib2d_travel = DcFreedriveTravel::new([0.0, 0.0]);
         let mut last_bus_voltage: f32 = crate::bsp::DEFAULT_VOLTAGE_LIMIT;
         let mut last_mcu_temp: f32 = 25.0;
         let mut last_currents_a: [f32; N_MOTORS] = [0.0; N_MOTORS];
@@ -901,11 +900,13 @@ mod dc_only {
             {
                 for i in 0..N_MOTORS {
                     let cmd = motor_states[i].calib_cmd;
-                    match cmd {
-                        9 if !calib2d.is_star_scan_active()
-                            && !calib2d.is_perimeter_sweep_active()
-                            && !calib2d.is_freedrive_active() =>
-                        {
+                    match classify_dc_calib_command(
+                        cmd,
+                        calib2d.is_star_scan_active(),
+                        calib2d.is_perimeter_sweep_active(),
+                        calib2d.is_freedrive_active(),
+                    ) {
+                        DcCalibCommandAction::StartPerimeterSweep => {
                             if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, Some(i)) {
                                 let use_joint_sensor = sensor_map[ia] == sensor_map[ib];
                                 let has_cs = [ia, ib].iter().all(|&idx| {
@@ -914,19 +915,24 @@ mod dc_only {
                                         .map(|cs| cs.has_current_sense())
                                         .unwrap_or(false)
                                 });
-                                let max_cur_a = motor_states[ia]
+                                let pair_cur = motor_states[ia]
                                     .current_limit
-                                    .min(motor_states[ib].current_limit)
-                                    .min(crate::bsp::CALIB_MAX_CURRENT_A);
-                                let max_volt_v = motor_states[ia]
+                                    .min(motor_states[ib].current_limit);
+                                let pair_volt = motor_states[ia]
                                     .voltage_limit
-                                    .min(motor_states[ib].voltage_limit)
-                                    .min(crate::bsp::CALIB_MAX_VOLTAGE_V);
-                                calib2d.config.probe_current_a = max_cur_a;
-                                calib2d.config.probe_voltage_v = max_volt_v;
-                                let probe_lim = calib2d
-                                    .config
-                                    .resolve_probe_limit(has_cs, max_cur_a, max_volt_v);
+                                    .min(motor_states[ib].voltage_limit);
+                                let plan = plan_dc_calibration_probe(
+                                    pair_cur,
+                                    pair_volt,
+                                    has_cs,
+                                    crate::bsp::CALIB_MAX_CURRENT_A,
+                                    crate::bsp::CALIB_MAX_VOLTAGE_V,
+                                );
+                                let max_volt_v = plan.probe_voltage_v;
+                                calib2d.config.probe_current_a = plan.probe_current_a;
+                                calib2d.config.probe_voltage_v = plan.probe_voltage_v;
+                                calib2d.config.probe_limit = plan.probe_limit;
+                                let probe_lim = plan.probe_limit;
                                 calib2d.config.sweep_velocity = 0.8;
                                 calib2d.config.stall_confirm_samples = 150;
                                 calib2d.config.max_radius = 2.0;
@@ -988,17 +994,13 @@ mod dc_only {
                                 motor_states[i].calib_cmd = 0;
                             }
                         }
-                        10 if !calib2d.is_star_scan_active()
-                            && !calib2d.is_perimeter_sweep_active()
-                            && !calib2d.is_freedrive_active() =>
-                        {
+                        DcCalibCommandAction::StartFreedrive => {
                             if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, Some(i)) {
                                 let init_m = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
                                 let j0 = diff_tx.forward(&init_m);
                                 let _ = calib2d.handle_command(CalibCommand::StartFreedrive2D);
                                 calib2d.start_freedrive(j0);
-                                calib2d_m_min = init_m;
-                                calib2d_m_max = init_m;
+                                calib2d_travel = DcFreedriveTravel::new(init_m);
                                 calib2d_pair = Some((ia, ib));
                                 SHARED_DC.lock(|dc| {
                                     let mut s = dc.borrow_mut();
@@ -1014,11 +1016,7 @@ mod dc_only {
                                 motor_states[i].calib_cmd = 0;
                             }
                         }
-                        2 | 8
-                            if calib2d.is_star_scan_active()
-                                || calib2d.is_perimeter_sweep_active()
-                                || calib2d.is_freedrive_active() =>
-                        {
+                        DcCalibCommandAction::Abort | DcCalibCommandAction::Reset => {
                             let _ = calib2d.handle_command(if cmd == 2 {
                                 CalibCommand::Abort
                             } else {
@@ -1049,12 +1047,9 @@ mod dc_only {
                             motor_states[i].calib_cmd = 0;
                             rprintln!("2D calibration aborted");
                         }
-                        7 if calib2d.is_freedrive_active() => {
+                        DcCalibCommandAction::FinishFreedrive => {
                             if let Some((ia, ib)) = calib2d_pair.take() {
-                                let travel = [
-                                    calib2d_m_max[0] - calib2d_m_min[0],
-                                    calib2d_m_max[1] - calib2d_m_min[1],
-                                ];
+                                let travel = calib2d_travel.travel();
                                 let m_zero = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
                                 let res = calib2d.finish_freedrive(m_zero, false, travel);
                                 let applied = SHARED_DC.lock(|dc| {
@@ -1090,13 +1085,18 @@ mod dc_only {
                         .current_sense()
                         .map(|cs| cs.has_current_sense())
                         .unwrap_or(false);
-                    let max_cur_a = s.current_limit.min(crate::bsp::CALIB_MAX_CURRENT_A);
-                    let max_volt_v = s.voltage_limit.min(crate::bsp::CALIB_MAX_VOLTAGE_V);
-                    calibrators[i].config.probe_current_a = max_cur_a;
-                    calibrators[i].config.probe_voltage_v = max_volt_v;
-                    let probe_lim = calibrators[i]
-                        .config
-                        .resolve_probe_limit(has_cs, max_cur_a, max_volt_v);
+                    let plan = plan_dc_calibration_probe(
+                        s.current_limit,
+                        s.voltage_limit,
+                        has_cs,
+                        crate::bsp::CALIB_MAX_CURRENT_A,
+                        crate::bsp::CALIB_MAX_VOLTAGE_V,
+                    );
+                    let max_volt_v = plan.probe_voltage_v;
+                    calibrators[i].config.probe_current_a = plan.probe_current_a;
+                    calibrators[i].config.probe_voltage_v = plan.probe_voltage_v;
+                    calibrators[i].config.probe_limit = plan.probe_limit;
+                    let probe_lim = plan.probe_limit;
                     calib1d_saved_mode[i] = Some(DcCalibSavedMode {
                         torque_controller: motors[i].torque_controller,
                         controller_mode: s.controller_mode,
@@ -1505,14 +1505,7 @@ mod dc_only {
             } else if calib2d.is_freedrive_active() {
                 if let Some((ia, ib)) = calib2d_pair {
                     let ma = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
-                    for idx in 0..2 {
-                        if ma[idx] < calib2d_m_min[idx] {
-                            calib2d_m_min[idx] = ma[idx];
-                        }
-                        if ma[idx] > calib2d_m_max[idx] {
-                            calib2d_m_max[idx] = ma[idx];
-                        }
-                    }
+                    calib2d_travel.observe(ma);
                     calib2d.sample_freedrive(diff_tx.forward(&ma));
                     let cnt = calib2d.freedrive_populated_count();
                     SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = cnt);

@@ -240,18 +240,18 @@ unsafe fn I3C2_ER() {
 }
 
 #[cfg(bus_i3c)]
-pub type TargetType = Stm32I3cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 896, 192>;
+pub type TargetType = Stm32I3cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 896, 200>;
 #[cfg(bus_i3c)]
 pub static mut TARGET_STORE: core::mem::MaybeUninit<TargetType> = core::mem::MaybeUninit::uninit();
 
 #[cfg(bus_i2c)]
-pub type I2cTargetType = Stm32I2cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 896, 192>;
+pub type I2cTargetType = Stm32I2cTarget<'static, MultiMotorState<N_MOTORS, SharedServoState>, 896, 200>;
 #[cfg(bus_i2c)]
 static mut I2C_TARGET_STORE: core::mem::MaybeUninit<I2cTargetType> = core::mem::MaybeUninit::uninit();
 
 /// Register map shared by both target adapters; telemetry sync only needs this.
 type TargetMap =
-    barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192>;
+    barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 200>;
 
 
 #[cfg(bus_i3c)]
@@ -342,6 +342,30 @@ fn sync_telemetry_into_target(map: &mut TargetMap) {
         let _ = map.set(RegisterId::SensorProxyData.aligned_offset(), &data);
         let _ = map.set(RegisterId::SensorProxyStatus.aligned_offset(), &[status]);
     }
+    // Raw HIL diagnostic telemetry (automated-hil-test-harness): publish
+    // the ControlTable fields the FOC runner stamped this tick into the
+    // packed RegisterId slots. The bridge returns Err for these ids, so
+    // the refresh below never overwrites them.
+    {
+        use barefoc_drivers::comms::registers::RegisterId;
+        let (ts, loop_us, raw_angle, ia, ib, ic) = SHARED_CONTROL_TABLE.lock(|ct| {
+            let t = ct.borrow();
+            (
+                t.sample_timestamp_us(),
+                t.sample_loop_time_us(),
+                t.raw_sensor_angle(),
+                t.phase_current_a(),
+                t.phase_current_b(),
+                t.phase_current_c(),
+            )
+        });
+        let _ = map.set(RegisterId::SampleTimestampUs.aligned_offset(), &ts.to_le_bytes());
+        let _ = map.set(RegisterId::SampleLoopTimeUs.aligned_offset(), &loop_us.to_le_bytes());
+        let _ = map.set(RegisterId::RawSensorAngle.aligned_offset(), &raw_angle.to_le_bytes());
+        let _ = map.set(RegisterId::PhaseCurrentA.aligned_offset(), &ia.to_le_bytes());
+        let _ = map.set(RegisterId::PhaseCurrentB.aligned_offset(), &ib.to_le_bytes());
+        let _ = map.set(RegisterId::PhaseCurrentC.aligned_offset(), &ic.to_le_bytes());
+    }
     refresh_telemetry_multi(map);
 }
 
@@ -351,7 +375,7 @@ fn sync_telemetry_into_target(map: &mut TargetMap) {
 /// pool and corrupted its claim state during cold boot.
 #[inline(never)]
 pub fn build_multibus_map_into(
-    multibus_map: &mut barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192>,
+    multibus_map: &mut barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 200>,
     initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
 ) {
     let bridge_motors: [SharedServoState; N_MOTORS] =
@@ -409,7 +433,7 @@ pub fn build_multibus_map_into(
 #[inline(never)]
 pub fn build_multibus_map(
     initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
-) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 192> {
+) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 200> {
     let bridge_motors: [SharedServoState; N_MOTORS] =
         core::array::from_fn(|i| SharedServoState(initial_motors[i]));
     let mut map = barefoc_multibus::table::RegMap::new(MultiMotorState::new(bridge_motors));

@@ -120,7 +120,8 @@ mod dc_only {
     use barefoc_core::control_table::COUPLING_PAIRS;
     use barefoc_core::control_table::{
         error_flags, ControlTable, ThermalReadings, CMD_REBOOT_BOOTLOADER, CMD_SAVE_CONFIG,
-        REG_GOAL_POSITION, REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT, REG_POS_P_GAIN,
+        REG_CURRENT_LIMIT, REG_GOAL_POSITION, REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT,
+        REG_POS_P_GAIN,
         REG_PRESENT_BUS_VOLTAGE, REG_PRESENT_CURRENT, REG_PRESENT_POSITION,
         REG_PRESENT_TEMPERATURE, REG_PRESENT_VELOCITY, REG_REBOOT_CMD, REG_SAVE_CONFIG_CMD,
         REG_VELOCITY_LIMIT, REG_VEL_D_GAIN, REG_VEL_I_GAIN, REG_VEL_P_GAIN, REG_VOLTAGE_LIMIT,
@@ -147,6 +148,7 @@ mod dc_only {
     use barefoc_core::motor::enums::{MotionControlType, TorqueControlType};
     use barefoc_core::safety::{SafetyConfig, SafetyInput, SafetySupervisor};
     use barefoc_core::traits::adc::AdcPin;
+    use barefoc_core::traits::current_sense::CurrentSense;
     use barefoc_core::traits::driver::DCDriver;
     use barefoc_core::traits::sensor::{
         Direction, Sensor, SensorBusControl, SensorConfig, SensorRuntimeConfig, SensorStatus,
@@ -799,6 +801,9 @@ mod dc_only {
 
         loop {
             ticker.next().await;
+            // HIL raw-telemetry epoch: tick start for LoopTimeUs (the
+            // publish point below stamps SampleTimestampUs/LoopTimeUs).
+            let loop_start_us = CLOCK.now_us();
             if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
                 crate::hal::watchdog_feed();
             }
@@ -1672,6 +1677,30 @@ mod dc_only {
             }
             let max_current_a = measured_currents.iter().cloned().fold(0.0f32, f32::max) / 1000.0;
 
+            // Raw HIL telemetry for this tick (automated-hil-test-harness):
+            // timestamp/loop-time from the Embassy clock, raw angle from
+            // the sensor read path latch (pre-offset/pre-direction, 0.0
+            // with no sensor), phase currents from motor 0's current
+            // sense. FishyServo's DRV8411A IPROPI mirror is single-phase:
+            // `CurrentMirrorSense::get_phase_currents` reports the sensed
+            // phase in `a` (signed) and 0.0 in `b`/`c` — best-available,
+            // documented degraded. No current-sense backend -> NaN triple.
+            let sample_ts_us = CLOCK.now_us();
+            let sample_loop_us =
+                sample_ts_us.wrapping_sub(loop_start_us).min(u16::MAX as u32) as u16;
+            let raw_sensor_angle = motors[0]
+                .sensor()
+                .map(|s| s.raw_sensor_angle())
+                .unwrap_or(0.0);
+            let (phase_current_a, phase_current_b, phase_current_c) =
+                match motors[0].current_sense_mut() {
+                    Some(cs) if cs.has_current_sense() => {
+                        let p = cs.get_phase_currents();
+                        (p.a, p.b, p.c)
+                    }
+                    _ => (f32::NAN, f32::NAN, f32::NAN),
+                };
+
             SHARED_CONTROL_TABLE.lock(|ct| {
                 let mut table = ct.borrow_mut();
 
@@ -1693,6 +1722,7 @@ mod dc_only {
                 table.write_f32(REG_VEL_D_GAIN, dc_motors[sel].pid_vel_d);
                 table.write_f32(REG_VOLTAGE_LIMIT, dc_motors[sel].voltage_limit);
                 table.write_f32(REG_VELOCITY_LIMIT, dc_motors[sel].velocity_limit);
+                table.write_f32(REG_CURRENT_LIMIT, dc_motors[sel].current_limit);
                 table.set_motor_homing_offset(0, dc_motors[0].current_angle);
                 table.set_sensor_bus_freq_hz(dc_motors[0].sensor_bus_freq_hz);
                 table.set_sensor_range(dc_motors[0].sensor_range);
@@ -1732,6 +1762,16 @@ mod dc_only {
                 table.write_f32(REG_PRESENT_CURRENT, max_current_a);
                 table.write_f32(REG_PRESENT_POSITION, shaft_angles[0]);
                 table.write_f32(REG_PRESENT_VELOCITY, shaft_vels[0]);
+                // HIL raw telemetry (read-only diagnostics; does not
+                // alter PresentPosition or any config register).
+                table.set_raw_telemetry(
+                    sample_ts_us,
+                    sample_loop_us,
+                    raw_sensor_angle,
+                    phase_current_a,
+                    phase_current_b,
+                    phase_current_c,
+                );
 
                 if !motors.iter().any(|m| m.enabled != 0)
                     && (crate::runners::board::SCAN_SENSORS_REQUESTED

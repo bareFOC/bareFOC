@@ -37,6 +37,8 @@ fn emit_check_cfg() {
         "has_foc",
         "has_i2c_sensors",
         "has_spi_sensors",
+        "has_ssi_sensors",
+        "has_qei_sensors",
         "sensor_tmag5273",
         "sensor_mt6701",
         "kinematics_2dof",
@@ -227,36 +229,31 @@ fn main() {
         println!("cargo:rustc-cfg=has_foc");
     }
 
-    // Emit per-bus sensor capability cfgs across all [sensor.*] buses (task 2.3).
-    let mut has_i2c_sensors = false;
-    let mut has_spi_sensors = false;
-    for s in board.sensor.values() {
-        let Some(bus) = s.bus.as_deref() else { continue };
-        let proto = board
-            .communication
-            .get(bus)
-            .map(|p| p.protocol.to_ascii_lowercase())
-            .unwrap_or_else(|| {
-                let upper = bus.to_ascii_uppercase();
-                if upper.starts_with("I2C") || upper.starts_with("I3C") {
-                    "i2c".to_string()
-                } else if upper.starts_with("SPI") {
-                    "spi".to_string()
-                } else {
-                    String::new()
-                }
-            });
-        match proto.as_str() {
-            "i2c" | "i3c" => has_i2c_sensors = true,
-            "spi" => has_spi_sensors = true,
-            _ => {}
-        }
-    }
-    if has_i2c_sensors {
+    // Emit per-transport sensor capability cfgs from the union of all
+    // slots' `supported_mask` (derived per-slot in bare-bsp from the
+    // slot's bus protocol / explicit `supported:` / locked `type:`).
+    // Drivers whose transport bit is absent are physically unreachable
+    // on this PCB and are compiled out of `UniversalSensor` (in
+    // barefoc-drivers, via its own build.rs reading the same
+    // `BAREFOC_BOARD`; see `sensor.rs` re-export note). SensorType ids
+    // below are the canonical `barefoc_registers::SensorType`
+    // discriminants (Tmag5273=2, As5600=3, As5048b=4, Mt6701=5,
+    // As5047p=6, As5048a=7, Ma730=8, GenericSsi=9, Qei=10, Hall=11).
+    // SSI sensors ride an SPI bus, so they also raise `has_spi_sensors`.
+    let supported_mask = board.supported_sensors_mask();
+    let has_sensor_id = |id: u16| (supported_mask & (1u16 << id)) != 0;
+    if has_sensor_id(2) || has_sensor_id(3) || has_sensor_id(4) {
         println!("cargo:rustc-cfg=has_i2c_sensors");
     }
-    if has_spi_sensors {
+    if has_sensor_id(6) || has_sensor_id(7) || has_sensor_id(8) || has_sensor_id(5) || has_sensor_id(9)
+    {
         println!("cargo:rustc-cfg=has_spi_sensors");
+    }
+    if has_sensor_id(5) || has_sensor_id(9) {
+        println!("cargo:rustc-cfg=has_ssi_sensors");
+    }
+    if has_sensor_id(10) || has_sensor_id(11) {
+        println!("cargo:rustc-cfg=has_qei_sensors");
     }
 
     // Emit sensor capability cfg

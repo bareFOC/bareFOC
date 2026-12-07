@@ -1771,6 +1771,14 @@ mod dc_only {
                     crate::runners::board::SENSOR_PROXY_RESULT_DIRTY.store(true, Ordering::Release);
                 }
 
+                // Transactional apply at this safe tick boundary: if the
+                // host staged a profile (burst writes) and requested
+                // CMD_APPLY_CONFIG, validate the whole table and bump
+                // REG_CONFIG_GENERATION exactly once on commit. Runs
+                // before the save-config handling below so a save in the
+                // same tick persists the validated generation.
+                let _ = table.poll_apply_config();
+
                 let save_req = SAVE_CONFIG_REQUESTED.swap(false, Ordering::Relaxed);
                 if save_req || table.read_u8(REG_SAVE_CONFIG_CMD) == CMD_SAVE_CONFIG {
                     table.write_u8(REG_SAVE_CONFIG_CMD, 0);

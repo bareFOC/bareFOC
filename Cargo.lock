@@ -134,6 +134,7 @@ dependencies = [
 name = "barefoc-drivers"
 version = "0.1.0"
 dependencies = [
+ "bare-bsp",
  "barefoc-core",
  "embedded-hal 1.0.0",
  "embedded-io 0.6.1",

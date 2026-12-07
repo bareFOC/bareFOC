@@ -262,6 +262,16 @@ impl RegisterBridge for SharedServoState {
             | RegisterId::OuterPidBeta_D
             | RegisterId::OuterPidBeta_Lim
             | RegisterId::OuterPidBeta_Ramp
+            | RegisterId::AdrcAlphaOmegaC
+            | RegisterId::AdrcAlphaOmegaO
+            | RegisterId::AdrcAlphaB0
+            | RegisterId::AdrcAlphaLim
+            | RegisterId::AdrcBetaOmegaC
+            | RegisterId::AdrcBetaOmegaO
+            | RegisterId::AdrcBetaB0
+            | RegisterId::AdrcBetaLim
+            | RegisterId::OuterControllerAlpha
+            | RegisterId::OuterControllerBeta
             | RegisterId::DiffMatrix_T11
             | RegisterId::DiffMatrix_T12
             | RegisterId::DiffMatrix_T21
@@ -361,6 +371,20 @@ impl RegisterBridge for SharedServoState {
                     RegisterId::Calib2DRayProgress => Ok(RegisterValue::U8(s.calib_2d_progress)),
                     RegisterId::OuterPidBeta_Ramp => {
                         Ok(RegisterValue::Float(s.kin.outer_pid_beta[4]))
+                    }
+                    RegisterId::AdrcAlphaOmegaC => Ok(RegisterValue::Float(s.kin.adrc_alpha[0])),
+                    RegisterId::AdrcAlphaOmegaO => Ok(RegisterValue::Float(s.kin.adrc_alpha[1])),
+                    RegisterId::AdrcAlphaB0 => Ok(RegisterValue::Float(s.kin.adrc_alpha[2])),
+                    RegisterId::AdrcAlphaLim => Ok(RegisterValue::Float(s.kin.adrc_alpha[3])),
+                    RegisterId::AdrcBetaOmegaC => Ok(RegisterValue::Float(s.kin.adrc_beta[0])),
+                    RegisterId::AdrcBetaOmegaO => Ok(RegisterValue::Float(s.kin.adrc_beta[1])),
+                    RegisterId::AdrcBetaB0 => Ok(RegisterValue::Float(s.kin.adrc_beta[2])),
+                    RegisterId::AdrcBetaLim => Ok(RegisterValue::Float(s.kin.adrc_beta[3])),
+                    RegisterId::OuterControllerAlpha => {
+                        Ok(RegisterValue::U8(s.kin.outer_controller_alpha))
+                    }
+                    RegisterId::OuterControllerBeta => {
+                        Ok(RegisterValue::U8(s.kin.outer_controller_beta))
                     }
                     RegisterId::DiffMatrix_T11 => Ok(RegisterValue::Float(s.kin.diff_matrix[0])),
                     RegisterId::DiffMatrix_T12 => Ok(RegisterValue::Float(s.kin.diff_matrix[1])),
@@ -491,6 +515,36 @@ impl RegisterBridge for SharedServoState {
                         }
                         (RegisterId::OuterPidBeta_Ramp, RegisterValue::Float(v)) => {
                             s.kin.outer_pid_beta[4] = v
+                        }
+                        (RegisterId::AdrcAlphaOmegaC, RegisterValue::Float(v)) => {
+                            s.kin.adrc_alpha[0] = v
+                        }
+                        (RegisterId::AdrcAlphaOmegaO, RegisterValue::Float(v)) => {
+                            s.kin.adrc_alpha[1] = v
+                        }
+                        (RegisterId::AdrcAlphaB0, RegisterValue::Float(v)) => {
+                            s.kin.adrc_alpha[2] = v
+                        }
+                        (RegisterId::AdrcAlphaLim, RegisterValue::Float(v)) => {
+                            s.kin.adrc_alpha[3] = v
+                        }
+                        (RegisterId::AdrcBetaOmegaC, RegisterValue::Float(v)) => {
+                            s.kin.adrc_beta[0] = v
+                        }
+                        (RegisterId::AdrcBetaOmegaO, RegisterValue::Float(v)) => {
+                            s.kin.adrc_beta[1] = v
+                        }
+                        (RegisterId::AdrcBetaB0, RegisterValue::Float(v)) => {
+                            s.kin.adrc_beta[2] = v
+                        }
+                        (RegisterId::AdrcBetaLim, RegisterValue::Float(v)) => {
+                            s.kin.adrc_beta[3] = v
+                        }
+                        (RegisterId::OuterControllerAlpha, RegisterValue::U8(v)) => {
+                            s.kin.outer_controller_alpha = v.min(1)
+                        }
+                        (RegisterId::OuterControllerBeta, RegisterValue::U8(v)) => {
+                            s.kin.outer_controller_beta = v.min(1)
                         }
                         (RegisterId::DiffMatrix_T11, RegisterValue::Float(v)) => {
                             s.kin.diff_matrix[0] = v

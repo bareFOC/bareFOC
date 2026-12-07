@@ -871,6 +871,14 @@ mod dc_only {
                     ja.pid_i = kin.outer_pid_alpha[1];
                     ja.pid_d = kin.outer_pid_alpha[2];
                     ja.max_vel = kin.outer_pid_alpha[3];
+                    ja.outer_controller =
+                        barefoc_core::kinematics::OuterController::from_mode_byte(
+                            kin.outer_controller_alpha,
+                        );
+                    ja.adrc_omega_c = kin.adrc_alpha[0];
+                    ja.adrc_omega_o = kin.adrc_alpha[1];
+                    ja.adrc_b0 = kin.adrc_alpha[2];
+                    ja.adrc_limit = kin.adrc_alpha[3];
                 }
                 if let Some(jb) = assembly.joints.get_mut(jb_idx) {
                     jb.gear_ratio = kin.gear_ratio;
@@ -879,6 +887,14 @@ mod dc_only {
                     jb.pid_i = kin.outer_pid_beta[1];
                     jb.pid_d = kin.outer_pid_beta[2];
                     jb.max_vel = kin.outer_pid_beta[3];
+                    jb.outer_controller =
+                        barefoc_core::kinematics::OuterController::from_mode_byte(
+                            kin.outer_controller_beta,
+                        );
+                    jb.adrc_omega_c = kin.adrc_beta[0];
+                    jb.adrc_omega_o = kin.adrc_beta[1];
+                    jb.adrc_b0 = kin.adrc_beta[2];
+                    jb.adrc_limit = kin.adrc_beta[3];
                 }
             }
 

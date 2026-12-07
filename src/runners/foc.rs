@@ -191,6 +191,25 @@ mod dc_only {
         }
     }
 
+    /// Restore a calibration-probe motor via the core helper and publish the
+    /// disarm + restored controller mode into `SHARED_DC`, so the axis stays
+    /// disabled until the host re-enables it (pre-unification DC runner
+    /// `restore_calib_motor` behavior). Returns the restored mode.
+    fn restore_probe_and_publish(
+        mot: &mut DCMotorType,
+        saved: DcCalibSavedMode,
+        normal_current_limit: f32,
+        idx: usize,
+    ) -> u8 {
+        let mode = restore_calibration_probe(mot, saved, normal_current_limit);
+        SHARED_DC.lock(|dc| {
+            let mut s = dc.borrow_mut();
+            s.motors[idx].enabled = false;
+            s.motors[idx].controller_mode = mode;
+        });
+        mode
+    }
+
     #[cfg(kinematics_2dof)]
     fn clear_all_calib_cmds() {
         SHARED_DC.lock(|dc| {
@@ -984,15 +1003,17 @@ mod dc_only {
                                 CalibCommand::Reset
                             });
                             if let Some((ia, ib)) = calib2d_pair.take() {
-                                restore_calibration_probe(
+                                restore_probe_and_publish(
                                     &mut motors[ia],
                                     calib2d_saved_mode[0],
                                     motor_states[ia].current_limit,
+                                    ia,
                                 );
-                                restore_calibration_probe(
+                                restore_probe_and_publish(
                                     &mut motors[ib],
                                     calib2d_saved_mode[1],
                                     motor_states[ib].current_limit,
+                                    ib,
                                 );
                                 SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = 0);
                                 motor_states[ia].enabled = false;
@@ -1079,8 +1100,9 @@ mod dc_only {
                 {
                     calibrators[i].abort();
                     if let Some(saved) = calib1d_saved_mode[i].take() {
-                        restore_calibration_probe(&mut motors[i], saved, s.current_limit);
-                        motor_states[i].controller_mode = saved.controller_mode;
+                        let mode =
+                            restore_probe_and_publish(&mut motors[i], saved, s.current_limit, i);
+                        motor_states[i].controller_mode = mode;
                     }
                     SHARED_DC.lock(|dc| dc.borrow_mut().motors[i].calib_cmd = 0);
                     motor_states[i].enabled = false;
@@ -1398,15 +1420,17 @@ mod dc_only {
                             SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = progress);
                         }
                         Ok(Some(res)) => {
-                            restore_calibration_probe(
+                            restore_probe_and_publish(
                                 &mut motors[ia],
                                 calib2d_saved_mode[0],
                                 motor_states[ia].current_limit,
+                                ia,
                             );
-                            restore_calibration_probe(
+                            restore_probe_and_publish(
                                 &mut motors[ib],
                                 calib2d_saved_mode[1],
                                 motor_states[ib].current_limit,
+                                ib,
                             );
                             SHARED_DC.lock(|dc| {
                                 let mut s = dc.borrow_mut();
@@ -1432,15 +1456,17 @@ mod dc_only {
                             rprintln!("2D perimeter-sweep done");
                         }
                         Err(_) => {
-                            restore_calibration_probe(
+                            restore_probe_and_publish(
                                 &mut motors[ia],
                                 calib2d_saved_mode[0],
                                 motor_states[ia].current_limit,
+                                ia,
                             );
-                            restore_calibration_probe(
+                            restore_probe_and_publish(
                                 &mut motors[ib],
                                 calib2d_saved_mode[1],
                                 motor_states[ib].current_limit,
+                                ib,
                             );
                             clear_all_calib_cmds();
                             calib2d_pair = None;
@@ -1484,10 +1510,11 @@ mod dc_only {
                             Ok(None) => {}
                             Ok(Some((min_p, max_p))) => {
                                 if let Some(saved) = calib1d_saved_mode[i].take() {
-                                    restore_calibration_probe(
+                                    restore_probe_and_publish(
                                         &mut *wrapped[i],
                                         saved,
                                         motor_states[i].current_limit,
+                                        i,
                                     );
                                 } else {
                                     wrapped[i].disable();
@@ -1508,10 +1535,11 @@ mod dc_only {
                             }
                             Err(_) => {
                                 if let Some(saved) = calib1d_saved_mode[i].take() {
-                                    restore_calibration_probe(
+                                    restore_probe_and_publish(
                                         &mut *wrapped[i],
                                         saved,
                                         motor_states[i].current_limit,
+                                        i,
                                     );
                                 } else {
                                     wrapped[i].disable();
@@ -1562,8 +1590,10 @@ mod dc_only {
                 let cur_ma = lpf_currents[i].update(raw_ma, &CLOCK);
                 let stat = motors[i].motor_status as u8;
 
-                let oc_trip_ma = (motor_states[i].current_limit * 1000.0).max(600.0);
-                if cur_ma > oc_trip_ma && motors[i].enabled != 0 {
+                // Hard 600 mA trip, independent of the configured current
+                // limit (pre-unification DC runner behavior; the safety
+                // supervisor additionally trips at the configured limit).
+                if cur_ma > 600.0 && motors[i].enabled != 0 {
                     rprintln!("OC trip m{}: {}mA", i, cur_ma as i32);
                     motors[i].disable();
                     SHARED_DC.lock(|dc| {

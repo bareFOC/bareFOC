@@ -24,7 +24,7 @@ embedded-hal-nb = "1.0"
 embedded-io = "0.6"
 embedded-can = "0.4"
 nb = "1.0"
-rtt-target = "0.6.2"
+rtt-target = { version = "0.6.2", optional = true }
 panic-rtt-target = { version = "0.2.0", optional = true }
 panic-halt = { version = "0.2", optional = true }
 heapless = "0.8"
@@ -34,7 +34,7 @@ bareboot-helper = { path = "../bareboot-helper" }
 barefoc-drivers = { path = "../barefoc-drivers/barefoc-drivers", default-features = false, features = ["encoders", "kinematics", "universal-sensor"] }
 barefoc-commander = { path = "../barefoc-comms/barefoc-commander", default-features = false, features = ["barefoc", "embedded-io"] }
 barefoc-multibus = { path = "../barefoc-comms/barefoc-multibus", default-features = false, features = ["simplefoc-profile"] }
-barefoc-rtt = { path = "../barefoc-comms/barefoc-rtt", default-features = false, features = ["rtt-target"] }
+barefoc-rtt = { path = "../barefoc-comms/barefoc-rtt", default-features = false, features = ["rtt-target"], optional = true }
 barefoc-stm32 = { path = "../barefoc-hal/barefoc-stm32", default-features = false }
 barefoc-rp = { path = "../barefoc-hal/barefoc-rp", default-features = false, optional = true }
 barefoc-py32 = { path = "../barefoc-hal/barefoc-py32", default-features = false, optional = true }
@@ -52,6 +52,11 @@ default = []
 # panic / hang at motor_task entry to prove failsafe + IWDG fallback.
 test-crash = []
 test-hang = []
+# SEGGER RTT logging + panic output. build.rs also emits `comm_rtt` when
+# barefoc.cfg declares `protocol: rtt`; pair that with this feature, e.g.
+# `--features stm32h5,rtt`. Without either, no RTT symbols are linked and
+# the panic handler falls back to panic-halt (or the board failsafe).
+rtt = ["dep:rtt-target", "dep:barefoc-rtt", "dep:panic-rtt-target"]
 stm32h5 = [
     "dep:embassy-stm32",
     "embassy-stm32/stm32h503kb",
@@ -59,7 +64,6 @@ stm32h5 = [
     "barefoc-stm32/multibus",
     "barefoc-stm32/bareboot",
     "barefoc-stm32/katapult",
-    "dep:panic-rtt-target",
 ]
 stm32g4 = [
     "dep:embassy-stm32",
@@ -96,7 +100,7 @@ nrf52840 = [
     "barefoc-nrf/nrf52840",
     "barefoc-nrf/bareboot",
     "dep:embassy-nrf",
-    "dep:panic-rtt-target",
+    "dep:panic-halt",
 ]
 bootloader = []
 kinematics-2dof = ["barefoc-core/kinematics-2dof"]

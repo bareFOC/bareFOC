@@ -40,7 +40,7 @@ macro_rules! assemble_motor_channels {
             use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
             use embassy_time::{Duration, Ticker};
             use mt6xxx_rs::SpiMode;
-            use rtt_target::rprintln;
+            use $crate::log::rprintln;
 
             let board = $crate::bsp::embassy_bsp::take_board_peripherals!(p);
             let shared_cs = $crate::bsp::embassy_bsp::init_shared_spi_cs_inactive_high!(p);
@@ -1313,7 +1313,7 @@ macro_rules! assemble_motor_channels {
             use embassy_stm32::time::Hertz;
             use embassy_time::{Duration, Ticker};
             use mt6xxx_rs::SpiMode;
-            use rtt_target::rprintln;
+            use $crate::log::rprintln;
 
             let board = $crate::bsp::embassy_bsp::take_board_peripherals!(p);
             let slot = board.slots.0;
@@ -1447,7 +1447,7 @@ macro_rules! assemble_motor_channels {
             use embassy_stm32::timer::low_level::CountingMode;
             use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
             use embassy_time::{Duration, Ticker};
-            use rtt_target::rprintln;
+            use $crate::log::rprintln;
 
             // High-rate FOC sub-steps per 1 kHz supervisor tick (REQ-3).
             const FOC_SUBSTEPS: u32 = 2;

@@ -25,7 +25,7 @@ use embassy_stm32::interrupt::InterruptExt;
 use embassy_time::Instant;
 use embassy_time::Timer;
 #[cfg(bus_i3c)]
-use rtt_target::rprintln;
+use crate::log::rprintln;
 
 use super::board::{
     clamp_coupling_mask, SharedServoState,

@@ -12,6 +12,7 @@ pub mod bsp {
 }
 
 mod hal;
+mod log;
 mod runners;
 
 #[embassy_executor::main]

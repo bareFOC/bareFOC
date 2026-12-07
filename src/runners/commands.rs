@@ -2,7 +2,8 @@ use barefoc_commander::kinematics::{
     parse_unified_command, CommanderNAxis, KinematicsCommander, UnifiedCommand,
 };
 use barefoc_core::kinematics::ActuatorAssembly;
-use rtt_target::rprintln;
+
+use crate::log::rprintln;
 
 use super::board::{clamp_coupling_mask, EmbassyClock, SHARED_DC};
 use crate::bsp::{N_MOTORS, N_SENSORS};

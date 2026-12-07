@@ -14,7 +14,8 @@ use core::cell::RefCell;
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
-use rtt_target::DownChannel;
+
+use crate::log::DownChannel;
 
 #[cfg_attr(not(has_foc), allow(dead_code))]
 pub static RTT_DOWN: Mutex<CriticalSectionRawMutex, RefCell<Option<DownChannel>>> =
@@ -31,17 +32,11 @@ pub async fn run(spawner: Spawner) {
 /// Runs the FOC/hybrid supervisor (DC+BLDC or BLDC-only boards).
 #[cfg(has_foc)]
 async fn run_foc(_spawner: Spawner) {
-    use rtt_target::{rprintln, rtt_init, set_print_channel};
-    let channels = rtt_init! {
-        up: {
-            0: { size: 4096, mode: rtt_target::ChannelMode::NoBlockSkip, name: "Terminal" }
-        }
-        down: {
-            0: { size: 128, name: "Terminal" }
-        }
-    };
-    set_print_channel(channels.up.0);
-    RTT_DOWN.lock(|c| *c.borrow_mut() = Some(channels.down.0));
+    use crate::log::rprintln;
+    // RTT terminal init is compiled out unless barefoc.cfg declares
+    // `protocol: rtt` (comm_rtt); see crate::log.
+    let down = crate::log::init();
+    RTT_DOWN.lock(|c| *c.borrow_mut() = Some(down));
     rprintln!(
         "{} BareFOC hybrid starting ({} Hz)...",
         crate::bsp::BOARD_NAME,
@@ -150,7 +145,8 @@ mod dc_only {
     use embassy_stm32::time::Hertz;
     use embassy_stm32::usart::Uart;
     use embassy_time::{Duration, Instant, Ticker, Timer};
-    use rtt_target::{rprintln, DownChannel};
+
+    use crate::log::{rprintln, DownChannel};
 
     use crate::bsp::{N_MOTORS, N_SENSORS};
     use crate::runners::board::{
@@ -1911,24 +1907,9 @@ mod dc_only {
 
     pub async fn run_dc_only(_spawner: Spawner) {
         unsafe { cortex_m::interrupt::enable() };
-        let channels = rtt_target::rtt_init! {
-            up: {
-                0: {
-                    size: 2048,
-                    mode: rtt_target::ChannelMode::NoBlockTrim,
-                    name: "Terminal"
-                }
-            }
-            down: {
-                0: {
-                    size: 128,
-                    mode: rtt_target::ChannelMode::NoBlockTrim,
-                    name: "Terminal"
-                }
-            }
-        };
-        rtt_target::set_print_channel(channels.up.0);
-        let rtt_down = channels.down.0;
+        // RTT terminal init is compiled out unless barefoc.cfg declares
+        // `protocol: rtt` (comm_rtt); see crate::log.
+        let rtt_down = crate::log::init_dc();
 
         rprintln!("{} DC {}m", crate::bsp::BOARD_NAME, N_MOTORS);
 

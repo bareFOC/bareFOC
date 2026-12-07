@@ -13,8 +13,14 @@ use embedded_hal::spi::{Operation, SpiBus, SpiDevice};
 #[cfg(mcu_stm32g431cb)]
 use panic_halt as _;
 
-#[cfg(mcu_nrf52840)]
+/// nRF52840 panic output follows the `.cfg` RTT gate: `panic-rtt-target`
+/// only when `comm_rtt` is active (pair `protocol: rtt` with the `rtt`
+/// cargo feature), otherwise `panic-halt`.
+#[cfg(all(mcu_nrf52840, comm_rtt))]
 use panic_rtt_target as _;
+
+#[cfg(all(mcu_nrf52840, not(comm_rtt)))]
+use panic_halt as _;
 
 #[cfg(mcu_stm32h503cb)]
 #[inline(never)]

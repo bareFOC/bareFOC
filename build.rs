@@ -40,6 +40,7 @@ fn emit_check_cfg() {
         "sensor_tmag5273",
         "sensor_mt6701",
         "kinematics_2dof",
+        "comm_rtt",
     ];
     for cfg in cfgs {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
@@ -62,6 +63,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=BAREFOC_BOARD");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOOTLOADER");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_RTT");
     println!("cargo:rerun-if-changed={}", board_path.display());
 
     let cfg_text = fs::read_to_string(&board_path)
@@ -116,6 +118,20 @@ fn main() {
         println!("cargo:rustc-cfg=mcu_py32f403");
     } else if mcu.starts_with("nrf52840") {
         println!("cargo:rustc-cfg=mcu_nrf52840");
+    }
+
+    // Emit comm_rtt when any [communication ...] port declares
+    // `protocol: rtt` (or the explicit `rtt` cargo feature is on). Without
+    // it, runners compile RTT init/logging out entirely (see src/log.rs):
+    // no rtt-target ring buffers in SRAM and no log format strings in
+    // flash. Pair a `protocol: rtt` cfg with `--features rtt` so the
+    // rtt-target/barefoc-rtt/panic-rtt-target crates are linked.
+    let cfg_declares_rtt = board
+        .communication
+        .values()
+        .any(|p| p.protocol.eq_ignore_ascii_case("rtt"));
+    if cfg_declares_rtt || env::var_os("CARGO_FEATURE_RTT").is_some() {
+        println!("cargo:rustc-cfg=comm_rtt");
     }
 
     // Emit primary communication bus capability cfg

@@ -88,6 +88,14 @@ async fn run_foc(_spawner: Spawner) {
             }
         }
 
+        // Seed driver preset metadata (MotorType masks/locks/budget) into
+        // the shared control table before channels come up (disarmed).
+        // `runners::board` is compiled for STM32H5 FOC and DC-only boards.
+        #[cfg(mcu_stm32h503cb)]
+        crate::runners::board::SHARED_CONTROL_TABLE.lock(|ct| {
+            crate::runners::board::seed_driver_slots(&mut ct.borrow_mut());
+        });
+
         let pwm_hz = crate::bsp::DRIVER_SLOT_METAS[0].pwm_frequency_hz;
         crate::bsp::embassy_bsp::build_motor_channels!(p, pwm_hz);
     }
@@ -407,6 +415,10 @@ mod dc_only {
                 meta.runtime_configurable,
             );
         }
+
+        // Driver presets → capable-motor masks / locks / HB budget (the
+        // Motor{i}Type bytes in the table carry the seeded defaults).
+        crate::runners::board::seed_driver_slots(&mut boot_table);
 
         SHARED_CONTROL_TABLE.lock(|ct| *ct.borrow_mut() = boot_table);
         GLOBAL_STORAGE.lock(|gs| *gs.borrow_mut() = Some(storage));

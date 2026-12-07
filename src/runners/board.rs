@@ -58,6 +58,51 @@ pub(crate) const fn clamp_coupling_mask(mask: u8) -> u8 {
     barefoc_core::control_table::clamp_coupling_mask_for_motors(mask, N_MOTORS)
 }
 
+/// Default runtime [`MotorType`](barefoc_core::control_table::MotorType) for
+/// a driver slot, derived from its BSP topology (falling back to the first
+/// capable type in BLDC → DC → Stepper order).
+fn driver_slot_default_motor_type(
+    topology: &str,
+    capable_motor_mask: u16,
+) -> barefoc_core::control_table::MotorType {
+    use barefoc_core::control_table::MotorType;
+    let preferred = if topology.eq_ignore_ascii_case("stepper") {
+        MotorType::Stepper
+    } else if topology.eq_ignore_ascii_case("h_bridge") {
+        MotorType::Dc
+    } else {
+        MotorType::Bldc
+    };
+    if capable_motor_mask & preferred.bit() != 0 {
+        return preferred;
+    }
+    for ty in [MotorType::Bldc, MotorType::Dc, MotorType::Stepper] {
+        if capable_motor_mask & ty.bit() != 0 {
+            return ty;
+        }
+    }
+    MotorType::None
+}
+
+/// Seed driver-slot capability metadata (capable-motor mask, lock state,
+/// half-bridge count, default `MotorType`) from generated
+/// `DRIVER_SLOT_METAS` into `table` — the driver-slot analogue of the
+/// `SENSOR_SLOTS` seeding in `load_boot_config`. Hardware-only presets
+/// (`drv8311h`, `drv8411a`, `generic_*`) arrive here as one shared generic
+/// half-bridge stage; dedicated STEP/DIR silicon arrives locked.
+pub fn seed_driver_slots(table: &mut ControlTable) {
+    for (slot_idx, meta) in crate::bsp::DRIVER_SLOT_METAS.iter().take(4).enumerate() {
+        let default_type = driver_slot_default_motor_type(meta.topology, meta.capable_motor_mask);
+        table.configure_driver_slot(
+            slot_idx,
+            default_type,
+            meta.capable_motor_mask,
+            meta.runtime_configurable,
+            meta.half_bridge_count,
+        );
+    }
+}
+
 /// Parses a decimal or `0x`-prefixed coupling mask argument from ASCII commands.
 pub(crate) fn parse_coupling_mask_arg(raw: &str) -> Option<u8> {
     let trimmed = raw.trim();

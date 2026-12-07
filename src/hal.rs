@@ -109,6 +109,24 @@ pub fn poll_host_bus<T: MultiBusTarget>(target: &mut T) {
     let _ = target.poll_service(&mut scratch);
 }
 
+/// STM32G4 hardware CORDIC startup probe (OpenSpec
+/// `optimize-foc-math-and-cordic`): constructs the
+/// [`barefoc_stm32::Stm32Cordic`] backend, evaluates `sincos(0)`, and
+/// returns `(sin, cos)` for the runner to log. Code-only enablement:
+/// the probe proves the peripheral path links and runs on STM32G4
+/// builds; dispatching the live FOC loop through
+/// `barefoc_core::math::cordic::{park_with_cordic, inv_park_with_cordic}`
+/// is pending a connected G4 board (Microspora) for on-silicon
+/// timing/accuracy verification.
+#[cfg(mcu_stm32g431cb)]
+pub fn probe_g4_cordic(
+    peri: embassy_stm32::Peri<'_, embassy_stm32::peripherals::CORDIC>,
+) -> (f32, f32) {
+    use barefoc_core::math::cordic::CordicTrig;
+    let mut cordic = barefoc_stm32::Stm32Cordic::new(peri);
+    cordic.sincos(0.0)
+}
+
 /// Configure STM32G431 clocks (HSI 16 MHz / 4 * 85 / 2 = 170 MHz SYSCLK).
 #[cfg(mcu_stm32g431cb)]
 pub fn configure_g4_clocks() -> embassy_stm32::Config {

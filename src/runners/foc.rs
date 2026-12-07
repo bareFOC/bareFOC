@@ -68,6 +68,15 @@ async fn run_foc(_spawner: Spawner) {
         #[cfg(mcu_stm32g431cb)]
         let mut p = embassy_stm32::init(embassy_stm32::Config::default());
 
+        // STM32G4 hardware CORDIC: enable the backend and probe it once
+        // at startup (see `hal::probe_g4_cordic`; live-loop dispatch
+        // pending G4 bench verification).
+        #[cfg(mcu_stm32g431cb)]
+        {
+            let (_s0, _c0) = crate::hal::probe_g4_cordic(p.CORDIC.reborrow());
+            rprintln!("CORDIC probe: sin(0)={} cos(0)={}", _s0, _c0);
+        }
+
         crate::bsp::embassy_bsp::apply_initial_pins!(p);
 
         #[cfg(bus_uart)]

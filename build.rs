@@ -11,6 +11,7 @@ fn emit_check_cfg() {
         "mcu_rp2040",
         "mcu_py32f072",
         "mcu_py32f403",
+        "mcu_nrf52840",
         "has_bootloader",
         "bus_i3c",
         "bus_i2c",
@@ -88,7 +89,8 @@ fn main() {
     let mcu_lower = board.board.mcu.to_ascii_lowercase();
     let is_fpu_mcu = mcu_lower.starts_with("stm32h503")
         || mcu_lower.starts_with("stm32g431")
-        || mcu_lower.starts_with("rp2350");
+        || mcu_lower.starts_with("rp2350")
+        || mcu_lower.starts_with("nrf52840");
     if board.kinematics_coupling_mask != 0 || (board.total_motor_channels() >= 2 && is_fpu_mcu) {
         println!("cargo:rustc-cfg=kinematics_2dof");
     }
@@ -112,6 +114,8 @@ fn main() {
         println!("cargo:rustc-cfg=mcu_py32f072");
     } else if mcu.starts_with("py32f403") {
         println!("cargo:rustc-cfg=mcu_py32f403");
+    } else if mcu.starts_with("nrf52840") {
+        println!("cargo:rustc-cfg=mcu_nrf52840");
     }
 
     // Emit primary communication bus capability cfg

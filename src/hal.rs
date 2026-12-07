@@ -13,6 +13,9 @@ use embedded_hal::spi::{Operation, SpiBus, SpiDevice};
 #[cfg(mcu_stm32g431cb)]
 use panic_halt as _;
 
+#[cfg(mcu_nrf52840)]
+use panic_rtt_target as _;
+
 #[cfg(mcu_stm32h503cb)]
 #[inline(never)]
 #[panic_handler]
@@ -123,6 +126,24 @@ pub fn configure_g4_clocks() -> embassy_stm32::Config {
     cfg.rcc.apb1_pre = APBPrescaler::Div1;
     cfg.rcc.apb2_pre = APBPrescaler::Div1;
     cfg
+}
+
+/// Configure nRF52840 clocks: external 32 MHz HFXO as HFCLK source
+/// (required for USB and accurate PWM), internal RC for LFCLK (RTC1 time
+/// driver). Upstream reference: Nordic nRF52840 PS §CLOCK.
+#[cfg(mcu_nrf52840)]
+pub fn configure_nrf_clocks() -> embassy_nrf::config::Config {
+    let mut cfg = embassy_nrf::config::Config::default();
+    cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
+    cfg.lfclk_source = embassy_nrf::config::LfclkSource::InternalRC;
+    cfg
+}
+
+/// Enter BareBoot on nRF52840 via the GPREGRET + mailbox handoff
+/// (`barefoc-nrf::bootloader::enter_bareboot`). Never returns.
+#[cfg(mcu_nrf52840)]
+pub fn enter_bareboot_nrf() -> ! {
+    barefoc_nrf::enter_bareboot()
 }
 
 /// Exclusive SPI device wrapper asserting chip-select around each transaction.

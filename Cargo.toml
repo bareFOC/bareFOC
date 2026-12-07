@@ -12,7 +12,8 @@ members = ["."]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = { version = "0.7", features = ["set-vtor", "set-sp"] }
 embassy-executor = { git = "https://github.com/embassy-rs/embassy", rev = "24e2f68a94e3840d4c0fc197addd161fcb71306c", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
-embassy-stm32 = { git = "https://github.com/embassy-rs/embassy", rev = "24e2f68a94e3840d4c0fc197addd161fcb71306c", features = ["time-driver-any", "unstable-pac"] }
+embassy-stm32 = { git = "https://github.com/embassy-rs/embassy", rev = "24e2f68a94e3840d4c0fc197addd161fcb71306c", features = ["time-driver-any", "unstable-pac"], optional = true }
+embassy-nrf = { git = "https://github.com/embassy-rs/embassy", rev = "24e2f68a94e3840d4c0fc197addd161fcb71306c", features = ["nrf52840", "time", "time-driver-rtc1"], optional = true }
 embassy-time = { git = "https://github.com/embassy-rs/embassy", rev = "24e2f68a94e3840d4c0fc197addd161fcb71306c", features = ["generic-queue-64"] }
 embassy-embedded-hal = { git = "https://github.com/embassy-rs/embassy", rev = "24e2f68a94e3840d4c0fc197addd161fcb71306c" }
 embassy-futures = { git = "https://github.com/embassy-rs/embassy", rev = "24e2f68a94e3840d4c0fc197addd161fcb71306c" }
@@ -37,6 +38,7 @@ barefoc-rtt = { path = "../barefoc-comms/barefoc-rtt", default-features = false,
 barefoc-stm32 = { path = "../barefoc-hal/barefoc-stm32", default-features = false }
 barefoc-rp = { path = "../barefoc-hal/barefoc-rp", default-features = false, optional = true }
 barefoc-py32 = { path = "../barefoc-hal/barefoc-py32", default-features = false, optional = true }
+barefoc-nrf = { path = "../barefoc-hal/barefoc-nrf", default-features = false, optional = true }
 tmag-rs = { path = "../barefoc-drivers/tmag-rs", default-features = false, features = ["barefoc"] }
 drv83xx-rs = { path = "../barefoc-drivers/drv83xx-rs", default-features = false, features = ["barefoc"] }
 mt6xxx-rs = { path = "../barefoc-drivers/mt6xxx-rs", default-features = false, features = ["barefoc"] }
@@ -51,6 +53,7 @@ default = []
 test-crash = []
 test-hang = []
 stm32h5 = [
+    "dep:embassy-stm32",
     "embassy-stm32/stm32h503kb",
     "barefoc-stm32/stm32h5",
     "barefoc-stm32/multibus",
@@ -59,6 +62,7 @@ stm32h5 = [
     "dep:panic-rtt-target",
 ]
 stm32g4 = [
+    "dep:embassy-stm32",
     "embassy-stm32/stm32g431cb",
     "barefoc-stm32/stm32g431cb",
     "dep:panic-halt",
@@ -86,6 +90,13 @@ py32f403 = [
     "barefoc-py32/py32f403",
     "barefoc-py32/bareboot",
     "dep:panic-halt",
+]
+nrf52840 = [
+    "dep:barefoc-nrf",
+    "barefoc-nrf/nrf52840",
+    "barefoc-nrf/bareboot",
+    "dep:embassy-nrf",
+    "dep:panic-rtt-target",
 ]
 bootloader = []
 kinematics-2dof = ["barefoc-core/kinematics-2dof"]

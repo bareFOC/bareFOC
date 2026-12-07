@@ -48,19 +48,45 @@ async fn run_foc(_spawner: Spawner) {
         crate::bsp::SYSTEM_CLOCK_HZ
     );
 
-    #[cfg(mcu_stm32h503cb)]
-    let mut p = {
-        let mut config = embassy_stm32::Config::default();
-        config.rcc.mux.spi2sel = embassy_stm32::pac::rcc::vals::Spisel::Per;
-        embassy_stm32::init(config)
-    };
-    #[cfg(mcu_stm32g431cb)]
-    let mut p = embassy_stm32::init(embassy_stm32::Config::default());
+    #[cfg(mcu_nrf52840)]
+    {
+        // nRF52840 platform bring-up (code-only scaffolding): initialize the
+        // HAL with the external crystal clocking and park disarmed. The FOC
+        // supervisor wiring for this platform lands with hardware bring-up;
+        // PWM outputs must never energize from this stub.
+        let _p = embassy_nrf::init(crate::hal::configure_nrf_clocks());
+        let _clock = barefoc_nrf::NrfClock::new();
+        rprintln!("BareFOC nRF52840 initialized (disarmed stub, hardware bring-up pending)");
+        loop {
+            embassy_time::Timer::after_millis(1000).await;
+        }
+    }
 
-    crate::bsp::embassy_bsp::apply_initial_pins!(p);
+    #[cfg(not(mcu_nrf52840))]
+    {
+        #[cfg(mcu_stm32h503cb)]
+        let mut p = {
+            let mut config = embassy_stm32::Config::default();
+            config.rcc.mux.spi2sel = embassy_stm32::pac::rcc::vals::Spisel::Per;
+            embassy_stm32::init(config)
+        };
+        #[cfg(mcu_stm32g431cb)]
+        let mut p = embassy_stm32::init(embassy_stm32::Config::default());
 
-    let pwm_hz = crate::bsp::DRIVER_SLOT_METAS[0].pwm_frequency_hz;
-    crate::bsp::embassy_bsp::build_motor_channels!(p, pwm_hz);
+        crate::bsp::embassy_bsp::apply_initial_pins!(p);
+
+        #[cfg(bus_uart)]
+        {
+            crate::hal::bootloader_set_active_bus(bareboot_helper::BUS_TYPE_UART, 0);
+            crate::runners::comms::init_uart_target(crate::bsp::COMM_BITRATE);
+            if let Ok(tok) = crate::runners::comms::uart_watchdog_task() {
+                _spawner.spawn(tok);
+            }
+        }
+
+        let pwm_hz = crate::bsp::DRIVER_SLOT_METAS[0].pwm_frequency_hz;
+        crate::bsp::embassy_bsp::build_motor_channels!(p, pwm_hz);
+    }
 }
 
 /// DC-only variant of the unified supervisor.

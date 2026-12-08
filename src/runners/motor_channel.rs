@@ -483,18 +483,32 @@ macro_rules! assemble_motor_channels {
                                     driver.enable();
                                     use barefoc_core::traits::sensor::Sensor as _;
                                     use barefoc_core::motor::RotorEstimator as _;
-                                    let va = (voltage_limit * 0.5).min(1.6);
-                                    barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, va, 0.0);
-                                    embassy_time::Timer::after_millis(400).await;
-                                    encoder.update(clock);
-                                    let a0 = encoder.get_angle();
-                                    barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, 0.0, va);
-                                    embassy_time::Timer::after_millis(400).await;
-                                    encoder.update(clock);
-                                    let a1 = encoder.get_angle();
-                                    let mut da = a1 - a0;
-                                    if da > core::f32::consts::PI { da -= core::f32::consts::TAU; }
-                                    if da < -core::f32::consts::PI { da += core::f32::consts::TAU; }
+                                    // Alignment pulses with retry: a single weak pulse
+                                    // against a cogging detent can leave da~=0, which
+                                    // silently poisons zero_el/sdir for the whole run.
+                                    let mut va = (voltage_limit * 0.5).min(1.6);
+                                    let mut a0 = 0.0f32;
+                                    let mut a1 = 0.0f32;
+                                    let mut da = 0.0f32;
+                                    let mut aligned = false;
+                                    for _attempt in 0..3u32 {
+                                        barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, va, 0.0);
+                                        embassy_time::Timer::after_millis(400).await;
+                                        encoder.update(clock);
+                                        a0 = encoder.get_angle();
+                                        barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, 0.0, va);
+                                        embassy_time::Timer::after_millis(400).await;
+                                        encoder.update(clock);
+                                        a1 = encoder.get_angle();
+                                        da = a1 - a0;
+                                        if da > core::f32::consts::PI { da -= core::f32::consts::TAU; }
+                                        if da < -core::f32::consts::PI { da += core::f32::consts::TAU; }
+                                        if da.abs() > 0.03 { aligned = true; break; }
+                                        va = (va * 1.4).min(2.2);
+                                    }
+                                    if !aligned {
+                                        rprintln!("[SFOC] align weak da={}deg (continuing)", da.to_degrees() as i32);
+                                    }
                                     let sdir = if da >= 0.0 { 1.0f32 } else { -1.0f32 };
                                     let zero_el = barefoc_core::math::normalize_angle(a0 * pole_pairs * sdir);
                                     rprintln!("[SFOC] a0={} a1={} da={} sdir={} zero_el={}", (a0.to_degrees()) as i32, (a1.to_degrees()) as i32, (da.to_degrees()) as i32, sdir as i32, (zero_el.to_degrees()) as i32);
@@ -524,6 +538,8 @@ macro_rules! assemble_motor_channels {
                                     let mut integ = 0.0f32;
                                     let mut prev_a = a1;
                                     let mut f_vel = 0.0f32;
+                                    let mut prev_us = barefoc_core::common::time::Clock::now_us(clock);
+                                    let mut vel_cmd = 0.0f32;
                                     let ticks = ((dur_s * 1000.0) as u32).max(100);
                                     let v_max = (voltage_limit * 0.5).min(1.8);
                                     for t in 0..ticks {
@@ -533,9 +549,16 @@ macro_rules! assemble_motor_channels {
                                         if d > core::f32::consts::PI { d -= core::f32::consts::TAU; }
                                         if d < -core::f32::consts::PI { d += core::f32::consts::TAU; }
                                         prev_a = a;
-                                        f_vel = f_vel * 0.98 + (d / 0.001) * 0.02;
-                                        let err = target_vel - f_vel;
-                                        integ = (integ + 0.15 * err * 0.001).clamp(-v_max, v_max);
+                                        // Real loop dt (wait_sample substeps stretch the
+                                        // period well past 1 ms; assuming 1 ms made the
+                                        // velocity estimate rock +-700 rpm).
+                                        let now_us = barefoc_core::common::time::Clock::now_us(clock);
+                                        let dt_s = ((now_us - prev_us) as f32 * 1.0e-6).max(1.0e-4);
+                                        prev_us = now_us;
+                                        f_vel = f_vel * 0.92 + (d / dt_s) * 0.08;
+                                        vel_cmd += (target_vel - vel_cmd).clamp(-30.0 * dt_s, 30.0 * dt_s);
+                                        let err = vel_cmd - f_vel;
+                                        integ = (integ + 0.15 * err * dt_s).clamp(-v_max, v_max);
                                         let uq = (0.03 * err + integ).clamp(-v_max, v_max);
                                         let ea = barefoc_core::math::normalize_angle(a * pole_pairs * sdir - zero_el);
                                         let (se, ce) = barefoc_core::math::sincos(ea);

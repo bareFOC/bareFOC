@@ -122,7 +122,10 @@ macro_rules! assemble_motor_channels {
                     csa_channels: [18, 19, 3], // PA4=INP18, PA5=INP19, PA6=INP3
                     vbus_or_phx_channel: 0,    // PA0=INP0
                     ph_channels: [1, 14, 15],  // PA1=INP1, PA2=INP14, PA3=INP15
-                    csa_gain_v_per_a: 0.50,
+                    // Must match the DRV8311H CSA gain setting below (Gain0V25 =
+                    // 0.25 V/A total). 0.50 here halved every measured current
+                    // (8 Dec audit: PI "1.4 A" was actually driving ~2.8 A).
+                    csa_gain_v_per_a: 0.25,
                     // Bench-measured 2026-12-08: default 11.0 over-reads by ~2.9x
                     // (13.7 V reported @5 V bus, 25.5 V @9 V); ~3.73 fits both.
                     vbus_scale: 3.73,
@@ -480,7 +483,7 @@ macro_rules! assemble_motor_channels {
                                     driver.enable();
                                     use barefoc_core::traits::sensor::Sensor as _;
                                     use barefoc_core::motor::RotorEstimator as _;
-                                    let va = (voltage_limit * 0.5).min(1.0);
+                                    let va = (voltage_limit * 0.5).min(1.6);
                                     barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, va, 0.0);
                                     embassy_time::Timer::after_millis(400).await;
                                     encoder.update(clock);

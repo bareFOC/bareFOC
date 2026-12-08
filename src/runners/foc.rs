@@ -2066,15 +2066,31 @@ mod dc_only {
             crate::hal::bootloader_set_active_bus(0, active_node_id);
             comms::init_i2c_target(active_node_id, host_i2c, initial_motors);
             unsafe {
-                interrupt::I2C2_EV.set_priority(Priority::P1);
+                // Demote all other IRQs from reset default 0x00 to P2 (0x20)
+                // so I2C2_EV/I2C2_ER at P0 (0x00) and TIM7 at P1 (0x10)
+                // preempt every peripheral/motor ISR promptly.
+                const NVIC_IPR_BASE: *mut u8 = 0xE000_E400 as *mut u8;
+                for irq in 0..128usize {
+                    let cur = core::ptr::read_volatile(NVIC_IPR_BASE.add(irq));
+                    if cur == 0 || cur == 0x10 {
+                        core::ptr::write_volatile(NVIC_IPR_BASE.add(irq), 0x20);
+                    }
+                }
+                // Highest priority: I2C byte capture / 0xF0 strobe must preempt
+                // the motor task and its critical sections' surroundings so RX
+                // bytes are captured promptly (no-stretch slave cannot hold SCL
+                // while waiting for a starved task).
+                interrupt::I2C2_EV.set_priority(Priority::P0);
                 interrupt::I2C2_EV.enable();
-                interrupt::I2C2_ER.set_priority(Priority::P1);
+                interrupt::I2C2_ER.set_priority(Priority::P0);
                 interrupt::I2C2_ER.enable();
+                interrupt::TIM7.set_priority(Priority::P1);
+                interrupt::TIM7.enable();
             }
 
             // Interrupt-executor context keeps the 0xF0 strobe deterministic even
             // when the 1 kHz motor task is busy (handsfree-app-updates section 6).
-            interrupt::TIM6.set_priority(Priority::P2);
+            interrupt::TIM6.set_priority(Priority::P3);
             let target_executor = comms::I2C_TARGET_EXECUTOR.start(interrupt::TIM6);
             target_executor
                 .spawn(comms::i2c_target_task().expect("Failed to create i2c target task token"));

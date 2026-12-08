@@ -44,7 +44,31 @@ pub static GLOBAL_STORAGE: Mutex<
     RefCell<Option<H5FlashStorage<embassy_stm32::flash::Flash<'static, Blocking>>>>,
 > = Mutex::new(RefCell::new(None));
 
-pub static SHARED_CONTROL_TABLE: Mutex<CriticalSectionRawMutex, RefCell<ControlTable>> =
+#[cfg(all(bus_i2c, feature = "stm32h5"))]
+pub struct Basepri1RawMutex;
+
+#[cfg(all(bus_i2c, feature = "stm32h5"))]
+unsafe impl embassy_sync::blocking_mutex::raw::RawMutex for Basepri1RawMutex {
+    const INIT: Self = Self;
+    fn lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let prev = cortex_m::register::basepri::read();
+        // Mask P1+ (TIM7 service_once + TIM6) while leaving P0 (I2C2_EV/ER)
+        // unmasked so NOSTRETCH byte pumping is never blocked.
+        if prev == 0 || prev > 0x10 {
+            unsafe { cortex_m::register::basepri::write(0x10) };
+        }
+        let out = f();
+        unsafe { cortex_m::register::basepri::write(prev) };
+        out
+    }
+}
+
+#[cfg(all(bus_i2c, feature = "stm32h5"))]
+pub type HostBusRawMutex = Basepri1RawMutex;
+#[cfg(not(all(bus_i2c, feature = "stm32h5")))]
+pub type HostBusRawMutex = CriticalSectionRawMutex;
+
+pub static SHARED_CONTROL_TABLE: Mutex<HostBusRawMutex, RefCell<ControlTable>> =
     Mutex::new(RefCell::new(ControlTable::empty()));
 
 pub const DEFAULT_COMM_ADDRESS: u8 = match crate::bsp::COMM_ADDRESS {
@@ -138,7 +162,7 @@ pub static CLOCK: EmbassyClock = EmbassyClock;
 // ---------------------------------------------------------------------------
 #[cfg(has_dc)]
 pub static GLOBAL_ADC: Mutex<
-    CriticalSectionRawMutex,
+    embassy_sync::blocking_mutex::raw::ThreadModeRawMutex,
     RefCell<Option<Adc<'static, VbusAdcPeripheral, Blocking>>>,
 > = Mutex::new(RefCell::new(None));
 
@@ -677,7 +701,7 @@ pub fn build_dynamic_transmission(
     )
 }
 
-pub static SHARED_DC: Mutex<CriticalSectionRawMutex, RefCell<DcRunnerState<N_MOTORS, N_SENSORS>>> =
+pub static SHARED_DC: Mutex<HostBusRawMutex, RefCell<DcRunnerState<N_MOTORS, N_SENSORS>>> =
     Mutex::new(RefCell::new(new_dc_runner_state()));
 
 // ---------------------------------------------------------------------------

@@ -269,10 +269,7 @@ fn with_i3c2_target<R>(f: impl FnOnce(&mut TargetType) -> R) -> R {
     res
 }
 
-fn latch_write_phase_to_shared_dc(map: &mut TargetMap) {
-    let handler = map.handler();
-    let sel = handler.selected();
-    let motors = handler.motors;
+fn apply_shared_dc_latch(sel: u8, motors: [SharedServoState; N_MOTORS]) {
     SHARED_DC.lock(|s| {
         let mut s = s.borrow_mut();
         s.selected_motor = sel;
@@ -282,7 +279,46 @@ fn latch_write_phase_to_shared_dc(map: &mut TargetMap) {
     });
 }
 
-fn sync_telemetry_into_target(map: &mut TargetMap) {
+fn latch_write_phase_to_shared_dc(map: &mut TargetMap) {
+    let handler = map.handler();
+    let sel = handler.selected();
+    let motors = handler.motors;
+    apply_shared_dc_latch(sel, motors);
+}
+
+// Compile-time packed offsets for the sync path: `aligned_offset()` is a
+// `const fn` linear search over `RegisterId::ALL`; binding these as `const`
+// forces compile-time evaluation so the (interrupt-masked) sync window
+// never pays the search. Canonical→packed translation cost is zero here.
+const OFF_CALIB_CMD: u16 =
+    barefoc_drivers::comms::registers::RegisterId::CalibCommand.aligned_offset();
+const OFF_SENSOR_PROXY_DATA: u16 =
+    barefoc_drivers::comms::registers::RegisterId::SensorProxyData.aligned_offset();
+const OFF_SENSOR_PROXY_STATUS: u16 =
+    barefoc_drivers::comms::registers::RegisterId::SensorProxyStatus.aligned_offset();
+const OFF_SAMPLE_TS: u16 =
+    barefoc_drivers::comms::registers::RegisterId::SampleTimestampUs.aligned_offset();
+const OFF_SAMPLE_LOOP: u16 =
+    barefoc_drivers::comms::registers::RegisterId::SampleLoopTimeUs.aligned_offset();
+const OFF_RAW_ANGLE: u16 =
+    barefoc_drivers::comms::registers::RegisterId::RawSensorAngle.aligned_offset();
+const OFF_PHASE_CUR_A: u16 =
+    barefoc_drivers::comms::registers::RegisterId::PhaseCurrentA.aligned_offset();
+const OFF_PHASE_CUR_B: u16 =
+    barefoc_drivers::comms::registers::RegisterId::PhaseCurrentB.aligned_offset();
+const OFF_PHASE_CUR_C: u16 =
+    barefoc_drivers::comms::registers::RegisterId::PhaseCurrentC.aligned_offset();
+
+/// Incremental telemetry sync that yields `BASEPRI=0x10` between small batches
+/// of registers so `TIM7` (`P1`) can service `ADDR`/`STOPF`/`prefill_read`
+/// within tens of microseconds instead of being masked for ~3.5 ms.
+#[cfg(bus_i2c)]
+fn sync_telemetry_into_target_chunked() {
+    use barefoc_drivers::comms::registers::RegisterId;
+    use barefoc_multibus::profile::REG_MOTOR_SELECT;
+
+    // 1. Copy shared state outside `BASEPRI=0x10` (or with short locks),
+    //    then apply header + HIL telemetry in one short critical window.
     let (selected, dc_motors, dc_coupling, dc_smap) = SHARED_DC.lock(|s| {
         let s = s.borrow();
         let mut smap4 = [0u8; 4];
@@ -291,24 +327,55 @@ fn sync_telemetry_into_target(map: &mut TargetMap) {
         }
         (s.selected_motor, s.motors, s.coupling_mask, smap4)
     });
-    let _ = map.handler().set_selected(selected);
+    let rw_dirty = RW_SYNC_NEEDED.swap(false, Ordering::AcqRel);
+    let scan_dirty = SCAN_RESULTS_DIRTY.swap(false, Ordering::AcqRel);
+    let proxy_dirty = SENSOR_PROXY_RESULT_DIRTY.swap(false, Ordering::AcqRel);
+    let (ts, loop_us, raw_angle, ia, ib, ic) = SHARED_CONTROL_TABLE.lock(|ct| {
+        let t = ct.borrow();
+        (
+            t.sample_timestamp_us(),
+            t.sample_loop_time_us(),
+            t.raw_sensor_angle(),
+            t.phase_current_a(),
+            t.phase_current_b(),
+            t.phase_current_c(),
+        )
+    });
+
+    let handler_rw_dirty = with_i2c2_map(|target| {
+        let map = target.server_mut().map_mut();
+        let _ = map.handler().set_selected(selected);
+        map.handler().rw_dirty
+    });
     for i in 0..N_MOTORS {
-        map.handler().motors[i] = SharedServoState(dc_motors[i]);
+        with_i2c2_map(|target| {
+            target.server_mut().map_mut().handler().motors[i] = SharedServoState(dc_motors[i]);
+        });
     }
-    if RW_SYNC_NEEDED.swap(false, Ordering::AcqRel) {
-        sync_rw_from_bridge_multi(map);
-        let _ = map.set(REG_COUPLING_MASK_OFFSET, &[dc_coupling]);
-        let _ = map.set(REG_SENSOR_MAP_MULTIBUS, &dc_smap);
-        let sel = (selected as usize).min(N_MOTORS - 1);
-        let _ = map.set(
-            barefoc_drivers::comms::registers::RegisterId::CalibCommand.aligned_offset(),
-            &[dc_motors[sel].calib_cmd],
-        );
+    if rw_dirty || handler_rw_dirty {
+        with_i2c2_map(|target| {
+            let map = target.server_mut().map_mut();
+            sync_rw_from_bridge_multi(map);
+            let _ = map.set(REG_COUPLING_MASK_OFFSET, &[dc_coupling]);
+            let _ = map.set(REG_SENSOR_MAP_MULTIBUS, &dc_smap);
+            let sel = (selected as usize).min(N_MOTORS - 1);
+            let _ = map.set(OFF_CALIB_CMD, &[dc_motors[sel].calib_cmd]);
+        });
     }
-    if SCAN_RESULTS_DIRTY.swap(false, Ordering::AcqRel) {
-        use barefoc_drivers::comms::registers::RegisterId;
-        const OFF_COUNT: u16 = RegisterId::ScanSensorCount.aligned_offset();
-        const OFF_S0: u16 = RegisterId::ScanSensor0.aligned_offset();
+    for (off, bytes) in [
+        (OFF_SAMPLE_TS, &ts.to_le_bytes()[..]),
+        (OFF_SAMPLE_LOOP, &loop_us.to_le_bytes()[..]),
+        (OFF_RAW_ANGLE, &raw_angle.to_le_bytes()[..]),
+        (OFF_PHASE_CUR_A, &ia.to_le_bytes()[..]),
+        (OFF_PHASE_CUR_B, &ib.to_le_bytes()[..]),
+        (OFF_PHASE_CUR_C, &ic.to_le_bytes()[..]),
+    ] {
+        with_i2c2_map(|target| {
+            let _ = target.server_mut().map_mut().set(off, bytes);
+        });
+    }
+
+    if scan_dirty {
         let (count, records) = SHARED_CONTROL_TABLE.lock(|ct| {
             let table = ct.borrow();
             let count = table.read_u8(REG_SCAN_SENSOR_COUNT);
@@ -328,45 +395,54 @@ fn sync_telemetry_into_target(map: &mut TargetMap) {
             }
             (count, recs)
         });
-        let _ = map.set(OFF_COUNT, &[count]);
-        for (slot, rec) in records.iter().enumerate() {
-            let _ = map.set(OFF_S0 + (slot as u16) * 4, rec);
-        }
+        const OFF_COUNT: u16 = RegisterId::ScanSensorCount.aligned_offset();
+        const OFF_S0: u16 = RegisterId::ScanSensor0.aligned_offset();
+        with_i2c2_map(|target| {
+            let map = target.server_mut().map_mut();
+            let _ = map.set(OFF_COUNT, &[count]);
+            for (slot, rec) in records.iter().enumerate() {
+                let _ = map.set(OFF_S0 + (slot as u16) * 4, rec);
+            }
+        });
     }
-    if SENSOR_PROXY_RESULT_DIRTY.swap(false, Ordering::AcqRel) {
-        use barefoc_drivers::comms::registers::RegisterId;
+
+    if proxy_dirty {
         let (data, status) = SHARED_DC.lock(|s| {
             let s = s.borrow();
             (s.sensor_proxy.data, s.sensor_proxy_status)
         });
-        let _ = map.set(RegisterId::SensorProxyData.aligned_offset(), &data);
-        let _ = map.set(RegisterId::SensorProxyStatus.aligned_offset(), &[status]);
-    }
-    // Raw HIL diagnostic telemetry (automated-hil-test-harness): publish
-    // the ControlTable fields the FOC runner stamped this tick into the
-    // packed RegisterId slots. The bridge returns Err for these ids, so
-    // the refresh below never overwrites them.
-    {
-        use barefoc_drivers::comms::registers::RegisterId;
-        let (ts, loop_us, raw_angle, ia, ib, ic) = SHARED_CONTROL_TABLE.lock(|ct| {
-            let t = ct.borrow();
-            (
-                t.sample_timestamp_us(),
-                t.sample_loop_time_us(),
-                t.raw_sensor_angle(),
-                t.phase_current_a(),
-                t.phase_current_b(),
-                t.phase_current_c(),
-            )
+        with_i2c2_map(|target| {
+            let map = target.server_mut().map_mut();
+            let _ = map.set(OFF_SENSOR_PROXY_DATA, &data);
+            let _ = map.set(OFF_SENSOR_PROXY_STATUS, &[status]);
         });
-        let _ = map.set(RegisterId::SampleTimestampUs.aligned_offset(), &ts.to_le_bytes());
-        let _ = map.set(RegisterId::SampleLoopTimeUs.aligned_offset(), &loop_us.to_le_bytes());
-        let _ = map.set(RegisterId::RawSensorAngle.aligned_offset(), &raw_angle.to_le_bytes());
-        let _ = map.set(RegisterId::PhaseCurrentA.aligned_offset(), &ia.to_le_bytes());
-        let _ = map.set(RegisterId::PhaseCurrentB.aligned_offset(), &ib.to_le_bytes());
-        let _ = map.set(RegisterId::PhaseCurrentC.aligned_offset(), &ic.to_le_bytes());
     }
-    refresh_telemetry_multi(map);
+
+    // 2. Refresh read-only telemetry registers one at a time: format outside
+    //    the critical section, then hold PRIMASK=1 only for the 4-byte copy.
+    let sel = (selected as usize).min(N_MOTORS - 1);
+    for id in RegisterId::ALL {
+        let offset = id.aligned_offset();
+        if id.is_read_only() && offset != REG_MOTOR_SELECT {
+            let width = id.expected_size();
+            let res = if (id as u8) <= 0x6C {
+                SharedServoState(dc_motors[sel]).read_reg(id)
+            } else {
+                SharedServoState(dc_motors[0]).read_reg(id)
+            };
+            if let Ok(val) = res {
+                let mut buf = [0u8; 16];
+                if let Ok(n) = val.to_bytes(&mut buf) {
+                    let len = width.min(n);
+                    with_i2c2_map(|target| {
+                        if !target.match_pending::<embassy_stm32::peripherals::I2C2>() {
+                            let _ = target.server_mut().map_mut().set(offset, &buf[..len]);
+                        }
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Fill `multibus_map` in place (typically a static placement). The
@@ -548,12 +624,23 @@ pub async fn i3c_target_task() {
 #[cfg(bus_i2c)]
 #[inline(always)]
 fn arm_i2c2_irqs() {
-    embassy_stm32::pac::I2C2.cr1().modify(|w| {
-        w.set_addrie(true);
-        w.set_errie(true);
+    // Re-arm protocol/error interrupts from TIM7 (P1) under a critical section
+    // so we never race P0 (`I2C2_EV`) on CR1 RMW. `txie` is owned by
+    // `prefill_read` / `pump_isr` and must not be clobbered here.
+    cortex_m::interrupt::free(|_| {
+        embassy_stm32::pac::I2C2.cr1().modify(|w| {
+            w.set_addrie(true);
+            w.set_rxie(true);
+            w.set_stopie(true);
+            w.set_errie(true);
+        });
     });
 }
 
+/// PAC-only I2C2 recovery (PE/TIMINGR/OAR1 restore + pump IRQ re-arm).
+/// This deliberately does NOT restore NOSTRETCH or pump ring state — the
+/// caller must follow with `Stm32I2cTarget::rearm_pump` (both call sites
+/// do) or the idle re-apply inside `service_once` on the next ISR entry.
 #[cfg(bus_i2c)]
 #[inline(never)]
 fn reset_i2c2(full_rcc_reset: bool) {
@@ -597,6 +684,7 @@ pub fn init_i2c_target(
     build_multibus_map_into(unsafe { &mut *map_ptr }, &initial_motors);
 
     finish_i2c_target_in_store(i2c, target_node_id, map_ptr);
+    sync_telemetry_into_target_chunked();
     I2C_TARGET_READY.store(true, Ordering::Release);
     arm_i2c2_irqs();
 }
@@ -616,11 +704,14 @@ fn finish_i2c_target_in_store(
     let server = RegServer::new(unsafe { core::ptr::read(map_ptr) });
     // Never fail silently: a dropped target leaves a dead bus with IRQs armed
     // (production lockout). Panic routes to failsafe recovery -> BareBoot.
-    let mut target =
-        Stm32I2cTarget::new(i2c, target_node_id, server).expect("I2C Target binding failed");
+    let mut target = Stm32I2cTarget::new::<embassy_stm32::peripherals::I2C2>(
+        i2c,
+        target_node_id,
+        server,
+    )
+    .expect("I2C Target binding failed");
     target.enable_bootloader(barefoc_stm32::bootloader::default_target());
     target.set_write_frame_hook(Some(bootloader_write_hook));
-    sync_telemetry_into_target(target.server_mut().map_mut());
 
     // SAFETY: the store is written exactly once during cold boot, before the
     // I2C2_EV/ER and TIM6 interrupt handlers are enabled.
@@ -628,6 +719,10 @@ fn finish_i2c_target_in_store(
         (*core::ptr::addr_of_mut!(I2C_TARGET_STORE)).write(target);
     }
 }
+
+#[cfg(bus_i2c)]
+static WRITE_FRAME_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Service I2C2 event/error activity from hardware ISR context (`I2C2_EV`/`I2C2_ER`).
 #[cfg(bus_i2c)]
@@ -638,13 +733,25 @@ unsafe fn service_i2c2_isr() {
     }
     // SAFETY: initialized in `init_i2c_target` before interrupts are enabled.
     let target = unsafe { &mut *(&raw mut I2C_TARGET_STORE).cast::<I2cTargetType>() };
+    // Run the byte pump at P0, and run `service_once()` at P0 for reads,
+    // repeated-START pointer latches, and <=2-byte writes so NOSTRETCH byte 0
+    // is preloaded into TXDR in <1 us. Multi-byte write frames (>2 bytes)
+    // invoke RegMap write hooks (`SHARED_DC`/`SHARED_CONTROL_TABLE`, which use
+    // Basepri1RawMutex), so those STOPF completions defer to TIM7 (P1).
+    target.pump_isr::<embassy_stm32::peripherals::I2C2>();
+    if target.stage_write_frame::<embassy_stm32::peripherals::I2C2>() {
+        record_host_bus_activity();
+        WRITE_FRAME_PENDING.store(true, Ordering::Release);
+        cortex_m::peripheral::NVIC::pend(embassy_stm32::pac::Interrupt::TIM7);
+    }
     for _ in 0..16 {
         match target.service_once::<embassy_stm32::peripherals::I2C2>() {
             Ok(ServiceOutcome::Idle) => break,
             Ok(ServiceOutcome::WritePhase { bytes }) => {
                 record_host_bus_activity();
                 if bytes > 2 {
-                    latch_write_phase_to_shared_dc(target.server_mut().map_mut());
+                    WRITE_FRAME_PENDING.store(true, Ordering::Release);
+                    cortex_m::peripheral::NVIC::pend(embassy_stm32::pac::Interrupt::TIM7);
                 }
             }
             Ok(ServiceOutcome::ReadPhase { .. }) => {
@@ -653,11 +760,62 @@ unsafe fn service_i2c2_isr() {
             Ok(ServiceOutcome::WriteRejected { .. }) => {}
             Err(_) => {
                 reset_i2c2(false);
+                target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
                 break;
             }
         }
     }
+    target.speculative_prefill_from_rx2::<embassy_stm32::peripherals::I2C2>();
     arm_i2c2_irqs();
+}
+
+#[cfg(bus_i2c)]
+#[interrupt]
+unsafe fn TIM7() {
+    if !I2C_TARGET_READY.load(Ordering::Acquire) {
+        return;
+    }
+    if WRITE_FRAME_PENDING.swap(false, Ordering::AcqRel) {
+        let (sel, motors) = with_i2c2_map(|target| {
+            if let Some(res) = target.apply_staged_write_frame::<embassy_stm32::peripherals::I2C2>() {
+                match res {
+                    Ok(ServiceOutcome::WritePhase { .. })
+                    | Ok(ServiceOutcome::ReadPhase { .. }) => {
+                        record_host_bus_activity();
+                    }
+                    Ok(ServiceOutcome::WriteRejected { .. })
+                    | Ok(ServiceOutcome::Idle) => {}
+                    Err(_) => {
+                        reset_i2c2(false);
+                        target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
+                    }
+                }
+            }
+            for _ in 0..16 {
+                match target.service_once::<embassy_stm32::peripherals::I2C2>() {
+                    Ok(ServiceOutcome::Idle) => break,
+                    Ok(ServiceOutcome::WritePhase { .. }) => {
+                        record_host_bus_activity();
+                    }
+                    Ok(ServiceOutcome::ReadPhase { .. }) => {
+                        record_host_bus_activity();
+                    }
+                    Ok(ServiceOutcome::WriteRejected { .. }) => {}
+                    Err(_) => {
+                        reset_i2c2(false);
+                        target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
+                        break;
+                    }
+                }
+            }
+            let handler = target.server_mut().map_mut().handler();
+            let sel = handler.selected();
+            let motors = handler.motors;
+            arm_i2c2_irqs();
+            (sel, motors)
+        });
+        apply_shared_dc_latch(sel, motors);
+    }
 }
 
 #[cfg(bus_i2c)]
@@ -670,6 +828,14 @@ unsafe fn I2C2_EV() {
 #[interrupt]
 unsafe fn I2C2_ER() {
     unsafe { service_i2c2_isr() };
+}
+
+#[cfg(bus_i2c)]
+fn with_i2c2_map<R>(f: impl FnOnce(&mut I2cTargetType) -> R) -> R {
+    cortex_m::interrupt::free(|_| {
+        let target = unsafe { &mut *(&raw mut I2C_TARGET_STORE).cast::<I2cTargetType>() };
+        f(target)
+    })
 }
 
 #[cfg(bus_i2c)]
@@ -687,6 +853,7 @@ pub async fn i2c_target_task() {
     // Reuse the generic host-bus liveness/health flags (shared state module).
     I3C_TARGET_ALIVE.store(true, Ordering::Relaxed);
     let mut sda_low_ms: u32 = 0;
+    let mut tick: u32 = 0;
     loop {
         if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
             crate::hal::watchdog_feed();
@@ -701,11 +868,95 @@ pub async fn i2c_target_task() {
             sda_low_ms = sda_low_ms.saturating_add(1);
             if sda_low_ms >= 50 {
                 I3C2_BUS_HEALTHY.store(false, Ordering::Relaxed);
-                cortex_m::interrupt::free(|_| reset_i2c2(true));
+                with_i2c2_target(|target| {
+                    reset_i2c2(true);
+                    target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
+                });
                 sda_low_ms = 0;
             }
         }
-        with_i2c2_target(|target| sync_telemetry_into_target(target.server_mut().map_mut()));
+        // Telemetry sync runs under `interrupt::free` (via
+        // `with_i2c2_target`), i.e. with the pump ISR masked off: at 1 MHz
+        // the RX FIFO budget is a few byte-times, so the sync is throttled
+        // to every 10th 1 ms tick (freshness ≤10 ms) and its register
+        // offsets are compile-time constants (see `sync_telemetry_into_target`).
+        tick = tick.wrapping_add(1);
+        if tick % 10 == 0 {
+            sync_telemetry_into_target_chunked();
+        }
         Timer::after_millis(1).await;
+    }
+}
+
+#[cfg(bus_uart)]
+static mut UART_TARGET_STORE: core::mem::MaybeUninit<barefoc_stm32::bus_target_uart::Stm32UartTarget> =
+    core::mem::MaybeUninit::uninit();
+
+#[cfg(bus_uart)]
+pub fn init_uart_target(bitrate: u32) {
+    let target = barefoc_stm32::bus_target_uart::Stm32UartTarget::new(bitrate);
+    unsafe {
+        (&raw mut UART_TARGET_STORE).write(core::mem::MaybeUninit::new(target));
+    }
+}
+
+#[cfg(bus_uart)]
+#[embassy_executor::task]
+pub async fn uart_watchdog_task() {
+    let mut tick_us: u32 = 0;
+    let mut elapsed_ms: u32 = 0;
+    let mut guard_cleared = false;
+    loop {
+        poll_uart_target();
+        Timer::after_micros(150).await;
+        tick_us = tick_us.saturating_add(150);
+        if tick_us >= 50_000 {
+            tick_us = 0;
+            crate::hal::watchdog_feed();
+            elapsed_ms = elapsed_ms.saturating_add(50);
+            if !guard_cleared && elapsed_ms >= 200 {
+                crate::hal::watchdog_clear_boot_guard();
+                guard_cleared = true;
+            }
+        }
+    }
+}
+
+#[cfg(bus_uart)]
+pub fn poll_uart_target() {
+    use barefoc_stm32::bus_target_uart::UartServiceOutcome;
+    let target = unsafe { &mut *(&raw mut UART_TARGET_STORE).cast::<barefoc_stm32::bus_target_uart::Stm32UartTarget>() };
+    match target.poll() {
+        UartServiceOutcome::None => {}
+        UartServiceOutcome::EnterBootloader => {
+            record_host_bus_activity();
+            crate::hal::watchdog_clear_boot_guard();
+            #[cfg(has_bootloader)]
+            {
+                let mut helper = crate::hal::bareboot_helper();
+                helper.set_active_bus(bareboot_helper::BUS_TYPE_UART, 0);
+                helper.enter(&mut barefoc_stm32::stm32h5::Stm32H5Bootloader::new());
+            }
+        }
+        UartServiceOutcome::Line(len) => {
+            record_host_bus_activity();
+            let mut cmd_buf = [0u8; 64];
+            cmd_buf[..len].copy_from_slice(&target.line_buf()[..len]);
+            let cmd = core::str::from_utf8(&cmd_buf[..len]).unwrap_or("").trim();
+            if cmd.eq_ignore_ascii_case("ping") {
+                target.write_bytes(b"pong\r\n");
+            } else if cmd.eq_ignore_ascii_case("bootloader") || cmd.eq_ignore_ascii_case("boot") {
+                target.write_bytes(b"ok\r\n");
+                crate::hal::watchdog_clear_boot_guard();
+                #[cfg(has_bootloader)]
+                {
+                    let mut helper = crate::hal::bareboot_helper();
+                    helper.set_active_bus(bareboot_helper::BUS_TYPE_UART, 0);
+                    helper.enter(&mut barefoc_stm32::stm32h5::Stm32H5Bootloader::new());
+                }
+            } else if cmd.eq_ignore_ascii_case("status") {
+                target.write_bytes(b"barefoc-ok\r\n");
+            }
+        }
     }
 }

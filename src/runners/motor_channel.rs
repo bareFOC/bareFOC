@@ -123,6 +123,9 @@ macro_rules! assemble_motor_channels {
                     vbus_or_phx_channel: 0,    // PA0=INP0
                     ph_channels: [1, 14, 15],  // PA1=INP1, PA2=INP14, PA3=INP15
                     csa_gain_v_per_a: 0.50,
+                    // Bench-measured 2026-12-08: default 11.0 over-reads by ~2.9x
+                    // (13.7 V reported @5 V bus, 25.5 V @9 V); ~3.73 fits both.
+                    vbus_scale: 3.73,
                     ..Default::default()
                 },
                 barefoc_stm32::foc_adc::SampleProfile::LowSideFoc,
@@ -341,6 +344,12 @@ macro_rules! assemble_motor_channels {
                                     if let Ok(v) = barefoc_commander::parse_f32(arg) {
                                         sensorless.ortega.config.bemf_pll_gain = v.max(0.0);
                                         rprintln!("[CMD] bemf_pll_gain={}", sensorless.ortega.config.bemf_pll_gain as i32);
+                                    }
+                                }
+                                b'Y' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.bemf_svpwm_enabled = v > 0.5;
+                                        rprintln!("[CMD] bemf_svpwm_feed={}", sensorless.ortega.config.bemf_svpwm_enabled as i32);
                                     }
                                 }
                                 b'v' => {
@@ -792,10 +801,22 @@ macro_rules! assemble_motor_channels {
                                         barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, ce * v, se * v);
                                         est_out.electrical_angle = ea;
                                         for _ in 0..substeps {
+                                            let mut bemf_feed = None;
                                             if let Some(s) = low_side_adc.wait_sample(20_000) {
                                                 shadow_i = s.i_ab;
+                                                bemf_feed = Some((s.ph_float_v, s.common_v, s.i_float_a));
                                             }
                                             est_out = sensorless.ortega.update((ce * v, se * v), shadow_i, supply_voltage, 50e-6);
+                                            // BEMF ZC feed (bench A/B, mirrors E-loop): gated by
+                                            // bemf_svpwm_enabled; no-op unless cross-check enabled.
+                                            if sensorless.ortega.config.bemf_svpwm_enabled {
+                                                if let Some((pf, cv, ia)) = bemf_feed {
+                                                    sensorless.ortega.step_bemf(
+                                                        barefoc_core::common::time::Clock::now_us(clock) as u64,
+                                                        pf, cv, ia,
+                                                    );
+                                                }
+                                            }
                                         }
                                         if step % 8 == 0 {
                                             encoder.update(clock);
@@ -818,12 +839,16 @@ macro_rules! assemble_motor_channels {
                                             let iq_sh = -se * shadow_i.0 + ce * shadow_i.1;
                                             let elec_vel_cur = (core::f32::consts::TAU / 12.0) / (dwell_cur * 1.0e-3);
                                             let ol_rpm_t = (elec_vel_cur / pole_pairs * 30.0 / core::f32::consts::PI) as i32;
-                                            rprintln!("[PSTEP] step={} mt_el={} est_mech={} err={} mt_rpm={} est_rpm={} conf={} act={}uWb res={}mV iq={}mA",
+                                            rprintln!("[PSTEP] step={} mt_el={} est_mech={} err={} mt_rpm={} est_rpm={} conf={} act={}uWb res={}mV iq={}mA bsec={} zc={} berr={} gate={}",
                                                 step, mt_el, est_mech, e_err, mt_rpm as i32, est_rpm as i32,
                                                 (est_out.lock_confidence * 100.0) as i32,
                                                 (diag.active_flux_magnitude_wb * 1.0e6) as i32,
                                                 (diag.voltage_residual_v * 1000.0) as i32,
-                                                (iq_sh * 1000.0) as i32);
+                                                (iq_sh * 1000.0) as i32,
+                                                diag.bemf_sector_angle_rad.to_degrees() as i32,
+                                                diag.bemf_zc_count as i32,
+                                                diag.bemf_angle_error_rad.to_degrees() as i32,
+                                                diag.bemf_gate_ok as i32);
                                             if (flight.count as usize) < 64 {
                                                 let idx = flight.count as usize;
                                                 flight.entries[idx] = OrtegaSnap {
@@ -934,7 +959,19 @@ macro_rules! assemble_motor_channels {
                                         let theta_seed = barefoc_core::math::normalize_angle(
                                             a_now * pole_pairs * dir_sign - enc_zero_el,
                                         );
-                                        let omega_seed = est_out.electrical_velocity;
+                                        // Seed velocity from the encoder delta over the last
+                                        // PSTEP telemetry window: the shadow estimate's velocity
+                                        // can be poisoned by BEMF correction under stepped-mode
+                                        // sampling conditions (observed 2026-12-08: est_rpm swings
+                                        // to -400), which corrupts the handover seed.
+                                        let omega_seed = {
+                                            let now_h = barefoc_core::common::time::Clock::now_us(clock);
+                                            let dt_h = ((now_h - prev_us) as f32 * 1.0e-6).max(1.0e-3);
+                                            let mut dpos_h = a_now - prev_pos;
+                                            if dpos_h > core::f32::consts::PI { dpos_h -= core::f32::consts::TAU; }
+                                            if dpos_h < -core::f32::consts::PI { dpos_h += core::f32::consts::TAU; }
+                                            dir_sign * pole_pairs * (dpos_h / dt_h)
+                                        };
                                         let ea_handover = barefoc_core::math::normalize_angle(
                                             theta_seed + dir_sign * 1.047_197_6,
                                         );
@@ -985,8 +1022,10 @@ macro_rules! assemble_motor_channels {
                                         let mut c_i_ab = shadow_i;
                                         for block in 0..4000u32 {
                                             for _ in 0..20u32 {
+                                                let mut bemf_feed = None;
                                                 if let Some(s) = low_side_adc.wait_sample(20_000) {
                                                     c_i_ab = s.i_ab;
+                                                    bemf_feed = Some((s.ph_float_v, s.common_v, s.i_float_a));
                                                 }
                                                 est_out = sensorless.step_ortega_if(
                                                     &mut driver,
@@ -996,6 +1035,14 @@ macro_rules! assemble_motor_channels {
                                                     supply_voltage,
                                                     50e-6,
                                                 );
+                                                if sensorless.ortega.config.bemf_svpwm_enabled {
+                                                    if let Some((pf, cv, ia)) = bemf_feed {
+                                                        sensorless.ortega.step_bemf(
+                                                            barefoc_core::common::time::Clock::now_us(clock) as u64,
+                                                            pf, cv, ia,
+                                                        );
+                                                    }
+                                                }
                                             }
                                             if block % 200 == 0 {
                                                 encoder.update(clock);
@@ -1016,14 +1063,18 @@ macro_rules! assemble_motor_channels {
                                                 let diag_c = sensorless.ortega.diagnostics();
                                                 let ol_rpm_c = ((sensorless.ol_vel / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
                                                 let est_rpm_c = ((est_out.electrical_velocity / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
-                                                rprintln!("[CLOSED] ol={} est={} mt={} err={} conf={} act={}uWb res={}mV iq={}mA uq={}mV locked={}",
+                                                rprintln!("[CLOSED] ol={} est={} mt={} err={} conf={} act={}uWb res={}mV iq={}mA uq={}mV locked={} bsec={} zc={} berr={} gate={}",
                                                     ol_rpm_c, est_rpm_c, mt_rpm_c as i32, e_err_c,
                                                     (est_out.lock_confidence * 100.0) as i32,
                                                     (diag_c.active_flux_magnitude_wb * 1.0e6) as i32,
                                                     (diag_c.voltage_residual_v * 1000.0) as i32,
                                                     (sensorless.last_iq * 1000.0) as i32,
                                                     (sensorless.last_uq * 1000.0) as i32,
-                                                    sensorless.locked as i32);
+                                                    sensorless.locked as i32,
+                                                    diag_c.bemf_sector_angle_rad.to_degrees() as i32,
+                                                    diag_c.bemf_zc_count as i32,
+                                                    diag_c.bemf_angle_error_rad.to_degrees() as i32,
+                                                    diag_c.bemf_gate_ok as i32);
                                                 if (flight.count as usize) < 64 {
                                                     let idx = flight.count as usize;
                                                     flight.entries[idx] = OrtegaSnap {

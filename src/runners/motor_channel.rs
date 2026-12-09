@@ -93,7 +93,10 @@ macro_rules! assemble_motor_channels {
             );
             let mut driver = Drv8311HDriver3PWM::new(bldc_pwm)
                 .with_sleep_pin(drv_sleep)
-                .with_csa_gain(Drv8311CsaGain::Gain0V25);
+                // Bench-verified 2026-12-09: Miniata GAIN pin floats (Hi-Z)
+                // -> hardware strap 1.0 V/A. fw 0.25 read currents 4x high
+                // (the 0.12 ohm R_fit anomaly + I/f pull-in failures).
+                .with_csa_gain(Drv8311CsaGain::Gain1V0);
             driver.params_mut().voltage_power_supply = 5.0;
             driver.params_mut().voltage_limit = 1.5;
             let _ = driver.init();
@@ -122,10 +125,13 @@ macro_rules! assemble_motor_channels {
                     csa_channels: [18, 19, 3], // PA4=INP18, PA5=INP19, PA6=INP3
                     vbus_or_phx_channel: 0,    // PA0=INP0
                     ph_channels: [1, 14, 15],  // PA1=INP1, PA2=INP14, PA3=INP15
-                    // Must match the DRV8311H CSA gain setting below (Gain0V25 =
-                    // 0.25 V/A total). 0.50 here halved every measured current
-                    // (8 Dec audit: PI "1.4 A" was actually driving ~2.8 A).
-                    csa_gain_v_per_a: 0.25,
+                    // Must match the DRV8311H hardware GAIN strap: floating
+                    // pin = 1.0 V/A (verified 2026-12-09 via J DC step +
+                    // PSU anchor: fw ia 6.41A @0.25 vs PSU-implied true
+                    // 1.69A, factor ~4). The earlier 0.50 value halved
+                    // currents the other way (8 Dec audit) — both wrong
+                    // because the strap was assumed, never measured.
+                    csa_gain_v_per_a: 1.0,
                     // Bench-measured 2026-12-08: default 11.0 over-reads by ~2.9x
                     // (13.7 V reported @5 V bus, 25.5 V @9 V); ~3.73 fits both.
                     vbus_scale: 3.73,
@@ -145,10 +151,12 @@ macro_rules! assemble_motor_channels {
             let mut sensorless = barefoc_core::motor::UniversalSensorless::new(
                 barefoc_core::motor::SensorlessConfig::default(),
                 barefoc_core::motor::OrtegaConfig {
-                    r_eff_ohm: 0.50,
+                    // Bench-measured 2026-12-09 (two-point Z @9V after CSA
+                    // strap fix to 1.0 V/A): slope 0.612 ohm, intercept 31 mV.
+                    r_eff_ohm: 0.61,
                     l_q_h: 18e-6,
                     lambda_m_wb: 0.00022,
-                    v_dead_v: 0.0,
+                    v_dead_v: 0.031,
                     gamma: 3.0e9,
                     dc_offset_gain: 0.0,
                     pll_kp: 250.0,
@@ -453,7 +461,7 @@ macro_rules! assemble_motor_channels {
                                     }
                                     driver.disable();
                                     if n > 0 {
-                                        rprintln!("[J] dc ia={}mA ib={}mA ic={}mA (fw gain 0.25) -- read PSU amps now-ish",
+                                        rprintln!("[J] dc ia={}mA ib={}mA ic={}mA (fw gain 1.0) -- read PSU amps now-ish",
                                             (acc.0 / n as f32 * 1000.0) as i32,
                                             (acc.1 / n as f32 * 1000.0) as i32,
                                             (acc.2 / n as f32 * 1000.0) as i32);

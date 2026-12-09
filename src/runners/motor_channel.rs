@@ -1261,6 +1261,7 @@ macro_rules! assemble_motor_channels {
                                     };
                                     let mut oo_last_enc_us: u32 = barefoc_core::common::time::Clock::now_us(clock);
                                     let mut oo_rotor_sum = 0.0f32;
+                                    let mut oo_prev_zc = 0u32;
                                     let mut oo_anchor_pos = oo_last_enc_pos;
                                     let mut oo_anchor_count: i32 = oo_count;
                                     loop {
@@ -1300,12 +1301,14 @@ macro_rules! assemble_motor_channels {
                                                 if rotor_elec_delta > 0.6 * field_delta {
                                                     frac_oo = (frac_oo + 0.05).clamp(0.0, 1.0);
                                                 }
-                                                rprintln!("[AM32] oo frac={} field={} rotor_delta={} det_sec={} zc={}",
+                                                rprintln!("[AM32] oo frac={} field={} rotor_delta={} det_sec={} zc={} zc_d={}",
                                                     frac_oo,
                                                     (core::f32::consts::FRAC_PI_3 / (oo_interval_us as f32 * 1.0e-6)) as i32,
                                                     rotor_elec_delta as i32,
                                                     det.sector(),
-                                                    det.zc_count());
+                                                    det.zc_count(),
+                                                    det.zc_count().saturating_sub(oo_prev_zc));
+                                                oo_prev_zc = det.zc_count();
                                                 oo_anchor_pos = pos;
                                                 oo_anchor_count = oo_count;
                                             }
@@ -1334,30 +1337,40 @@ macro_rules! assemble_motor_channels {
                                             let _ = det.update_sample_with_current(now_u as u64, Some((s.ph_v[fi], common_v)), Some(s.i_float_a));
                                         }
                                     }
-                                    // Final seed at ramp end with a fresh timestamp and
-                                    // timeout scaled to the handover interval (fixed 80 ms
-                                    // would fire before the first ZC could ever confirm).
+                                    // Fresh seed at ramp end: sector = field sector (rotor
+                                    // encoder-gated into sync), interval = true field
+                                    // interval. (Warm shadow transfer tried 2026-12-09:
+                                    // shadow interval EMA was stale at 17.2 ms vs field
+                                    // 3.09 ms — blanking lockout — so fresh seed wins.)
                                     det_cfg.bemf_timeout_us = (oo_interval_us as u32 * 7).max(25_000);
+                                    let field_sector = oo_count.rem_euclid(6);
+                                    let shadow_int = det.commutation_interval_us() as i32;
                                     let det_zc_at_handover = det.zc_count();
                                     let mut det = barefoc_core::motor::BemfZeroCrossDetector::new(det_cfg);
                                     let now_end = barefoc_core::common::time::Clock::now_us(clock) as u64;
-                                    det.reset(oo_count.rem_euclid(6) as u8, dir_step > 0.0, now_end, oo_interval_us as u32);
-                                    rprintln!("[AM32] open-loop done count={} sector={} interval={}us shadow_zc={} -> BEMF loop tgt={}",
-                                        oo_count, oo_count.rem_euclid(6), oo_interval_us, det_zc_at_handover, target_elec as i32);
+                                    det.reset(field_sector as u8, dir_step > 0.0, now_end, oo_interval_us as u32);
+                                    let sec_off = (det.sector() as i32 - field_sector).rem_euclid(6);
+                                    rprintln!("[AM32] open-loop done count={} field_sec={} det_sec={} off={} interval={}us shadow_zc={} shadow_int={}us -> BEMF loop tgt={}",
+                                        oo_count, field_sector, det.sector(), sec_off, oo_interval_us, det_zc_at_handover, shadow_int, target_elec as i32);
                                     // Phase 2: BEMF zero-crossing commutation.
-                                    let mut uq_pi = 0.75 * dir_step;
+                                    // Bumpless entry: ramp drove uq=1.2*dir_step; match it
+                                    // so tick 1 of the BEMF loop has no torque dip.
+                                    let mut uq_pi = 1.2 * dir_step;
                                     let mut tick_a = 0u32;
                                     let mut enc_prev_us_a: u32 = 0;
                                     let mut enc_prev_pos_a = 0.0f32;
                                     let mut mt_vel_a = 0.0f32;
                                     let mut faulted = false;
+                                    let mut n_ok = 0u32;
+                                    let mut n_blind = 0u32;
                                     let mut last_ph_v_a = [0.0f32; 3];
                                     let mut last_common_a = 0.0f32;
                                     let mut last_ph_float_a = 0.0f32;
                                     loop {
                                         let now_us = barefoc_core::common::time::Clock::now_us(clock);
                                         if now_us.saturating_sub(t_start) as f32 * 1.0e-6 > dur_s { break; }
-                                        let fi_aim = match det.floating_phase() {
+                                        let phys_sector = (det.sector() as i32 - sec_off).rem_euclid(6) as u8;
+                                        let fi_aim = match barefoc_core::motor::sector_floating_phase(phys_sector) {
                                             barefoc_core::motor::FloatingPhase::PhaseA => 0u8,
                                             barefoc_core::motor::FloatingPhase::PhaseB => 1u8,
                                             _ => 2u8,
@@ -1371,14 +1384,31 @@ macro_rules! assemble_motor_channels {
                                             // self-triggers). i_float_a still comes from
                                             // the aimed injected slot for demag arming.
                                             let fi = fi_aim as usize;
+                                            // Coherent same-instant PH3 feed (BLHeli-style):
+                                            // the TRGO2 rotated frame's COMMON (averaged
+                                            // across PWM instants) injects switching spikes
+                                            // into diff and self-triggers the detector.
+                                            // sample_ph3_now now restores frame mode (HAL fix).
                                             let ph3 = low_side_adc.sample_ph3_now();
                                             let common_v = (ph3[0] + ph3[1] + ph3[2]) / 3.0;
+                                            if tick_a < 10 {
+                                                let cm2 = (s.ph_v[0] + s.ph_v[1] + s.ph_v[2]) / 3.0;
+                                                rprintln!("[AM32] t{} fi={} ph3={}mV cm3={}mV trgo2={}mV cm2={}mV",
+                                                    tick_a, fi,
+                                                    (ph3[fi] * 1000.0) as i32, (common_v * 1000.0) as i32,
+                                                    (s.ph_v[fi] * 1000.0) as i32, (cm2 * 1000.0) as i32);
+                                            }
                                             last_ph_v_a = ph3;
                                             last_common_a = common_v;
                                             let ev = det.update_sample_with_current(now_us as u64, Some((ph3[fi], common_v)), Some(s.i_float_a));
-                                            if matches!(ev, barefoc_core::motor::BemfStepEvent::Fault(_)) {
-                                                faulted = true;
-                                                break;
+                                            match ev {
+                                                barefoc_core::motor::BemfStepEvent::Commutated { zc_valid: true, .. } => { n_ok += 1; }
+                                                barefoc_core::motor::BemfStepEvent::BlindCommutated { .. } => { n_blind += 1; }
+                                                barefoc_core::motor::BemfStepEvent::Fault(_) => {
+                                                    faulted = true;
+                                                    break;
+                                                }
+                                                _ => {}
                                             }
                                             let est_vel = det.estimated_electrical_velocity();
                                             let est_clamped = est_vel.clamp(
@@ -1392,15 +1422,31 @@ macro_rules! assemble_motor_channels {
                                                 state: barefoc_core::motor::SensorlessState::BemfClosedLoop,
                                                 modulation: barefoc_core::motor::enums::FOCModulationType::Trapezoid_120,
                                                 phases_enabled: true,
-                                                electrical_angle: det.sector_electrical_angle(),
+                                                electrical_angle: (phys_sector as f32) * core::f32::consts::FRAC_PI_3,
                                                 uq: uq_cmd,
                                                 ud: 0.0,
-                                                sector: det.sector(),
+                                                sector: phys_sector,
                                                 estimated_elec_velocity_rad_s: est_vel,
                                             };
                                             barefoc_core::motor::drive_sensorless_output(&mut driver, &out);
+                                            // 1 ms-cadence encoder velocity (print-cadence
+                                            // sampling aliases badly at these speeds).
+                                            if now_us.saturating_sub(enc_prev_us_a) >= 1_000 {
+                                                use barefoc_core::traits::sensor::Sensor as _;
+                                                encoder.update(clock);
+                                                let pos = encoder.get_angle();
+                                                if enc_prev_us_a != 0 {
+                                                    let dt_s = (now_us - enc_prev_us_a) as f32 * 1.0e-6;
+                                                    let mut dpos = pos - enc_prev_pos_a;
+                                                    if dpos > core::f32::consts::PI { dpos -= core::f32::consts::TAU; }
+                                                    if dpos < -core::f32::consts::PI { dpos += core::f32::consts::TAU; }
+                                                    mt_vel_a = mt_vel_a * 0.8 + (dpos / dt_s) * 0.2;
+                                                }
+                                                enc_prev_us_a = now_us;
+                                                enc_prev_pos_a = pos;
+                                            }
                                             tick_a += 1;
-                                            if tick_a % 2000 == 0 {
+                                            if tick_a % 2000 == 0 || tick_a == 100 {
                                                 use barefoc_core::traits::sensor::Sensor as _;
                                                 encoder.update(clock);
                                                 let pos = encoder.get_angle();
@@ -1417,11 +1463,11 @@ macro_rules! assemble_motor_channels {
                                                 let mut e_err = (sdir * out.electrical_angle) - mt_el;
                                                 if e_err > core::f32::consts::PI { e_err -= core::f32::consts::TAU; }
                                                 if e_err < -core::f32::consts::PI { e_err += core::f32::consts::TAU; }
-                                                rprintln!("[AM32] sec={} west={} mt_rpm={} err={} uq={}mV zc={} ph={}cm={}df={}",
+                                                rprintln!("[AM32] sec={} west={} mt_rpm={} err={} uq={}mV zc={} ok={} blind={} ph={}cm={}df={}",
                                                     out.sector, est_vel as i32,
                                                     (mt_vel_a * 30.0 / core::f32::consts::PI) as i32,
                                                     e_err.to_degrees() as i32, (out.uq * 1000.0) as i32,
-                                                    det.zc_count(),
+                                                    det.zc_count(), n_ok, n_blind,
                                                     (last_ph_float_a * 1000.0) as i32,
                                                     (last_common_a * 1000.0) as i32,
                                                     ((last_ph_float_a - last_common_a) * 1000.0) as i32);
@@ -1429,7 +1475,8 @@ macro_rules! assemble_motor_channels {
                                         }
                                     }
                                     if faulted {
-                                        rprintln!("[AM32] BEMF desync fault");
+                                        rprintln!("[AM32] BEMF desync fault ticks={} zc={} interval={}us sec={}",
+                                            tick_a, det.zc_count(), det.commutation_interval_us() as i32, det.sector());
                                     }
                                     driver.disable();
                                     rprintln!("[AM32] done");

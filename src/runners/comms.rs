@@ -852,28 +852,30 @@ fn with_i2c2_target<R>(f: impl FnOnce(&mut I2cTargetType) -> R) -> R {
 pub async fn i2c_target_task() {
     // Reuse the generic host-bus liveness/health flags (shared state module).
     I3C_TARGET_ALIVE.store(true, Ordering::Relaxed);
-    let mut sda_low_ms: u32 = 0;
+    let mut stuck_ms: u32 = 0;
     let mut tick: u32 = 0;
     loop {
         if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
             crate::hal::watchdog_feed();
         }
-        let sda_low =
-            embassy_stm32::pac::GPIOB.idr().read().idr(4) == embassy_stm32::pac::gpio::vals::Idr::Low;
-        let bus_busy = embassy_stm32::pac::I2C2.isr().read().busy();
-        if !sda_low {
-            sda_low_ms = 0;
-            I3C2_BUS_HEALTHY.store(true, Ordering::Relaxed);
-        } else if !bus_busy {
-            sda_low_ms = sda_low_ms.saturating_add(1);
-            if sda_low_ms >= 50 {
+        let gpio_b = embassy_stm32::pac::GPIOB.idr().read().0;
+        let line_low = (gpio_b & ((1 << 3) | (1 << 4))) != ((1 << 3) | (1 << 4));
+        let isr = embassy_stm32::pac::I2C2.isr().read().0;
+        let bus_progress = (isr & 0x2E) != 0;
+        let bus_busy = (isr & (1 << 15)) != 0;
+        if (line_low || bus_busy) && !bus_progress {
+            stuck_ms = stuck_ms.saturating_add(1);
+            if stuck_ms >= 50 {
                 I3C2_BUS_HEALTHY.store(false, Ordering::Relaxed);
                 with_i2c2_target(|target| {
                     reset_i2c2(true);
                     target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
                 });
-                sda_low_ms = 0;
+                stuck_ms = 0;
             }
+        } else {
+            stuck_ms = 0;
+            I3C2_BUS_HEALTHY.store(true, Ordering::Relaxed);
         }
         // Telemetry sync runs under `interrupt::free` (via
         // `with_i2c2_target`), i.e. with the pump ISR masked off: at 1 MHz

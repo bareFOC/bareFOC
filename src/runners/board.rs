@@ -16,7 +16,7 @@ use barefoc_stm32::stm32h5::H5FlashStorage;
 use embassy_stm32::adc::{Adc, SampleTime};
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::Blocking;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant};
 
@@ -40,7 +40,7 @@ pub static BOOT_GUARD_CLEARED: AtomicBool = AtomicBool::new(false);
 pub static RW_SYNC_NEEDED: AtomicBool = AtomicBool::new(false);
 
 pub static GLOBAL_STORAGE: Mutex<
-    CriticalSectionRawMutex,
+    ThreadModeRawMutex,
     RefCell<Option<H5FlashStorage<embassy_stm32::flash::Flash<'static, Blocking>>>>,
 > = Mutex::new(RefCell::new(None));
 

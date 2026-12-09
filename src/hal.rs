@@ -25,7 +25,19 @@ use panic_halt as _;
 #[cfg(mcu_stm32h503cb)]
 #[inline(never)]
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    // Bench hygiene (rtt builds): leave the panic location in the RTT ring
+    // buffer before the failsafe reset, so a panic never masquerades as a
+    // silent boot-loop. The ring survives in RAM across the reset until the
+    // next app boot re-initializes it; the spin delay gives a live host
+    // poller time to drain it.
+    #[cfg(comm_rtt)]
+    {
+        rtt_target::rprintln!("[PANIC] {}", info);
+        for _ in 0..2_000_000 {
+            core::hint::spin_loop();
+        }
+    }
     barefoc_stm32::bootloader::barefoc_failsafe_recovery();
 }
 

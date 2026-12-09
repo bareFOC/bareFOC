@@ -122,7 +122,16 @@ macro_rules! assemble_motor_channels {
                     csa_channels: [18, 19, 3], // PA4=INP18, PA5=INP19, PA6=INP3
                     vbus_or_phx_channel: 0,    // PA0=INP0
                     ph_channels: [1, 14, 15],  // PA1=INP1, PA2=INP14, PA3=INP15
-                    csa_gain_v_per_a: 0.50,
+                    // Must match the DRV8311H CSA gain setting below (Gain0V25 =
+                    // 0.25 V/A total). 0.50 here halved every measured current
+                    // (8 Dec audit: PI "1.4 A" was actually driving ~2.8 A).
+                    csa_gain_v_per_a: 0.25,
+                    // Bench-measured 2026-12-08: default 11.0 over-reads by ~2.9x
+                    // (13.7 V reported @5 V bus, 25.5 V @9 V); ~3.73 fits both.
+                    vbus_scale: 3.73,
+                    // Sample regular PH_x frame mid-active-vector (OC5 @ ARR/2):
+                    // the only instant a tri-stated phase shows its BEMF.
+                    regular_trigger_oc5_mid: true,
                     ..Default::default()
                 },
                 barefoc_stm32::foc_adc::SampleProfile::LowSideFoc,
@@ -343,6 +352,12 @@ macro_rules! assemble_motor_channels {
                                         rprintln!("[CMD] bemf_pll_gain={}", sensorless.ortega.config.bemf_pll_gain as i32);
                                     }
                                 }
+                                b'Y' => {
+                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
+                                        sensorless.ortega.config.bemf_svpwm_enabled = v > 0.5;
+                                        rprintln!("[CMD] bemf_svpwm_feed={}", sensorless.ortega.config.bemf_svpwm_enabled as i32);
+                                    }
+                                }
                                 b'v' => {
                                     if let Ok(v) = barefoc_commander::parse_f32(arg) {
                                         sensorless.ortega.config.bemf_vel_fusion_gain = v.max(0.0);
@@ -471,18 +486,32 @@ macro_rules! assemble_motor_channels {
                                     driver.enable();
                                     use barefoc_core::traits::sensor::Sensor as _;
                                     use barefoc_core::motor::RotorEstimator as _;
-                                    let va = (voltage_limit * 0.5).min(1.0);
-                                    barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, va, 0.0);
-                                    embassy_time::Timer::after_millis(400).await;
-                                    encoder.update(clock);
-                                    let a0 = encoder.get_angle();
-                                    barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, 0.0, va);
-                                    embassy_time::Timer::after_millis(400).await;
-                                    encoder.update(clock);
-                                    let a1 = encoder.get_angle();
-                                    let mut da = a1 - a0;
-                                    if da > core::f32::consts::PI { da -= core::f32::consts::TAU; }
-                                    if da < -core::f32::consts::PI { da += core::f32::consts::TAU; }
+                                    // Alignment pulses with retry: a single weak pulse
+                                    // against a cogging detent can leave da~=0, which
+                                    // silently poisons zero_el/sdir for the whole run.
+                                    let mut va = (voltage_limit * 0.5).min(1.6);
+                                    let mut a0 = 0.0f32;
+                                    let mut a1 = 0.0f32;
+                                    let mut da = 0.0f32;
+                                    let mut aligned = false;
+                                    for _attempt in 0..3u32 {
+                                        barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, va, 0.0);
+                                        embassy_time::Timer::after_millis(400).await;
+                                        encoder.update(clock);
+                                        a0 = encoder.get_angle();
+                                        barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, 0.0, va);
+                                        embassy_time::Timer::after_millis(400).await;
+                                        encoder.update(clock);
+                                        a1 = encoder.get_angle();
+                                        da = a1 - a0;
+                                        if da > core::f32::consts::PI { da -= core::f32::consts::TAU; }
+                                        if da < -core::f32::consts::PI { da += core::f32::consts::TAU; }
+                                        if da.abs() > 0.03 { aligned = true; break; }
+                                        va = (va * 1.4).min(2.2);
+                                    }
+                                    if !aligned {
+                                        rprintln!("[SFOC] align weak da={}deg (continuing)", da.to_degrees() as i32);
+                                    }
                                     let sdir = if da >= 0.0 { 1.0f32 } else { -1.0f32 };
                                     let zero_el = barefoc_core::math::normalize_angle(a0 * pole_pairs * sdir);
                                     rprintln!("[SFOC] a0={} a1={} da={} sdir={} zero_el={}", (a0.to_degrees()) as i32, (a1.to_degrees()) as i32, (da.to_degrees()) as i32, sdir as i32, (zero_el.to_degrees()) as i32);
@@ -512,6 +541,8 @@ macro_rules! assemble_motor_channels {
                                     let mut integ = 0.0f32;
                                     let mut prev_a = a1;
                                     let mut f_vel = 0.0f32;
+                                    let mut prev_us = barefoc_core::common::time::Clock::now_us(clock);
+                                    let mut vel_cmd = 0.0f32;
                                     let ticks = ((dur_s * 1000.0) as u32).max(100);
                                     let v_max = (voltage_limit * 0.5).min(1.8);
                                     for t in 0..ticks {
@@ -521,9 +552,16 @@ macro_rules! assemble_motor_channels {
                                         if d > core::f32::consts::PI { d -= core::f32::consts::TAU; }
                                         if d < -core::f32::consts::PI { d += core::f32::consts::TAU; }
                                         prev_a = a;
-                                        f_vel = f_vel * 0.98 + (d / 0.001) * 0.02;
-                                        let err = target_vel - f_vel;
-                                        integ = (integ + 0.15 * err * 0.001).clamp(-v_max, v_max);
+                                        // Real loop dt (wait_sample substeps stretch the
+                                        // period well past 1 ms; assuming 1 ms made the
+                                        // velocity estimate rock +-700 rpm).
+                                        let now_us = barefoc_core::common::time::Clock::now_us(clock);
+                                        let dt_s = ((now_us - prev_us) as f32 * 1.0e-6).max(1.0e-4);
+                                        prev_us = now_us;
+                                        f_vel = f_vel * 0.92 + (d / dt_s) * 0.08;
+                                        vel_cmd += (target_vel - vel_cmd).clamp(-30.0 * dt_s, 30.0 * dt_s);
+                                        let err = vel_cmd - f_vel;
+                                        integ = (integ + 0.15 * err * dt_s).clamp(-v_max, v_max);
                                         let uq = (0.03 * err + integ).clamp(-v_max, v_max);
                                         let ea = barefoc_core::math::normalize_angle(a * pole_pairs * sdir - zero_el);
                                         let (se, ce) = barefoc_core::math::sincos(ea);
@@ -792,10 +830,22 @@ macro_rules! assemble_motor_channels {
                                         barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, ce * v, se * v);
                                         est_out.electrical_angle = ea;
                                         for _ in 0..substeps {
+                                            let mut bemf_feed = None;
                                             if let Some(s) = low_side_adc.wait_sample(20_000) {
                                                 shadow_i = s.i_ab;
+                                                bemf_feed = Some((s.ph_float_v, s.common_v, s.i_float_a));
                                             }
                                             est_out = sensorless.ortega.update((ce * v, se * v), shadow_i, supply_voltage, 50e-6);
+                                            // BEMF ZC feed (bench A/B, mirrors E-loop): gated by
+                                            // bemf_svpwm_enabled; no-op unless cross-check enabled.
+                                            if sensorless.ortega.config.bemf_svpwm_enabled {
+                                                if let Some((pf, cv, ia)) = bemf_feed {
+                                                    sensorless.ortega.step_bemf(
+                                                        barefoc_core::common::time::Clock::now_us(clock) as u64,
+                                                        pf, cv, ia,
+                                                    );
+                                                }
+                                            }
                                         }
                                         if step % 8 == 0 {
                                             encoder.update(clock);
@@ -818,12 +868,16 @@ macro_rules! assemble_motor_channels {
                                             let iq_sh = -se * shadow_i.0 + ce * shadow_i.1;
                                             let elec_vel_cur = (core::f32::consts::TAU / 12.0) / (dwell_cur * 1.0e-3);
                                             let ol_rpm_t = (elec_vel_cur / pole_pairs * 30.0 / core::f32::consts::PI) as i32;
-                                            rprintln!("[PSTEP] step={} mt_el={} est_mech={} err={} mt_rpm={} est_rpm={} conf={} act={}uWb res={}mV iq={}mA",
+                                            rprintln!("[PSTEP] step={} mt_el={} est_mech={} err={} mt_rpm={} est_rpm={} conf={} act={}uWb res={}mV iq={}mA bsec={} zc={} berr={} gate={}",
                                                 step, mt_el, est_mech, e_err, mt_rpm as i32, est_rpm as i32,
                                                 (est_out.lock_confidence * 100.0) as i32,
                                                 (diag.active_flux_magnitude_wb * 1.0e6) as i32,
                                                 (diag.voltage_residual_v * 1000.0) as i32,
-                                                (iq_sh * 1000.0) as i32);
+                                                (iq_sh * 1000.0) as i32,
+                                                diag.bemf_sector_angle_rad.to_degrees() as i32,
+                                                diag.bemf_zc_count as i32,
+                                                diag.bemf_angle_error_rad.to_degrees() as i32,
+                                                diag.bemf_gate_ok as i32);
                                             if (flight.count as usize) < 64 {
                                                 let idx = flight.count as usize;
                                                 flight.entries[idx] = OrtegaSnap {
@@ -934,7 +988,19 @@ macro_rules! assemble_motor_channels {
                                         let theta_seed = barefoc_core::math::normalize_angle(
                                             a_now * pole_pairs * dir_sign - enc_zero_el,
                                         );
-                                        let omega_seed = est_out.electrical_velocity;
+                                        // Seed velocity from the encoder delta over the last
+                                        // PSTEP telemetry window: the shadow estimate's velocity
+                                        // can be poisoned by BEMF correction under stepped-mode
+                                        // sampling conditions (observed 2026-12-08: est_rpm swings
+                                        // to -400), which corrupts the handover seed.
+                                        let omega_seed = {
+                                            let now_h = barefoc_core::common::time::Clock::now_us(clock);
+                                            let dt_h = ((now_h - prev_us) as f32 * 1.0e-6).max(1.0e-3);
+                                            let mut dpos_h = a_now - prev_pos;
+                                            if dpos_h > core::f32::consts::PI { dpos_h -= core::f32::consts::TAU; }
+                                            if dpos_h < -core::f32::consts::PI { dpos_h += core::f32::consts::TAU; }
+                                            dir_sign * pole_pairs * (dpos_h / dt_h)
+                                        };
                                         let ea_handover = barefoc_core::math::normalize_angle(
                                             theta_seed + dir_sign * 1.047_197_6,
                                         );
@@ -985,8 +1051,10 @@ macro_rules! assemble_motor_channels {
                                         let mut c_i_ab = shadow_i;
                                         for block in 0..4000u32 {
                                             for _ in 0..20u32 {
+                                                let mut bemf_feed = None;
                                                 if let Some(s) = low_side_adc.wait_sample(20_000) {
                                                     c_i_ab = s.i_ab;
+                                                    bemf_feed = Some((s.ph_float_v, s.common_v, s.i_float_a));
                                                 }
                                                 est_out = sensorless.step_ortega_if(
                                                     &mut driver,
@@ -996,6 +1064,14 @@ macro_rules! assemble_motor_channels {
                                                     supply_voltage,
                                                     50e-6,
                                                 );
+                                                if sensorless.ortega.config.bemf_svpwm_enabled {
+                                                    if let Some((pf, cv, ia)) = bemf_feed {
+                                                        sensorless.ortega.step_bemf(
+                                                            barefoc_core::common::time::Clock::now_us(clock) as u64,
+                                                            pf, cv, ia,
+                                                        );
+                                                    }
+                                                }
                                             }
                                             if block % 200 == 0 {
                                                 encoder.update(clock);
@@ -1016,14 +1092,18 @@ macro_rules! assemble_motor_channels {
                                                 let diag_c = sensorless.ortega.diagnostics();
                                                 let ol_rpm_c = ((sensorless.ol_vel / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
                                                 let est_rpm_c = ((est_out.electrical_velocity / pole_pairs) * dir_sign * 30.0 / core::f32::consts::PI) as i32;
-                                                rprintln!("[CLOSED] ol={} est={} mt={} err={} conf={} act={}uWb res={}mV iq={}mA uq={}mV locked={}",
+                                                rprintln!("[CLOSED] ol={} est={} mt={} err={} conf={} act={}uWb res={}mV iq={}mA uq={}mV locked={} bsec={} zc={} berr={} gate={}",
                                                     ol_rpm_c, est_rpm_c, mt_rpm_c as i32, e_err_c,
                                                     (est_out.lock_confidence * 100.0) as i32,
                                                     (diag_c.active_flux_magnitude_wb * 1.0e6) as i32,
                                                     (diag_c.voltage_residual_v * 1000.0) as i32,
                                                     (sensorless.last_iq * 1000.0) as i32,
                                                     (sensorless.last_uq * 1000.0) as i32,
-                                                    sensorless.locked as i32);
+                                                    sensorless.locked as i32,
+                                                    diag_c.bemf_sector_angle_rad.to_degrees() as i32,
+                                                    diag_c.bemf_zc_count as i32,
+                                                    diag_c.bemf_angle_error_rad.to_degrees() as i32,
+                                                    diag_c.bemf_gate_ok as i32);
                                                 if (flight.count as usize) < 64 {
                                                     let idx = flight.count as usize;
                                                     flight.entries[idx] = OrtegaSnap {
@@ -1050,6 +1130,309 @@ macro_rules! assemble_motor_channels {
                                     }
                                     driver.disable();
                                     rprintln!("[PSTEP] done");
+                                }
+                                b'A' => {
+                                    // AM32-style sensorless commutation: sine slow-start
+                                    // (CurrentIf) -> Trapezoid_120 BEMF zero-crossing
+                                    // closed loop with EN-pin phase tri-state.
+                                    // Usage: A<mech_rad_s>[,<dur_s>]. Encoder is
+                                    // ground-truth instrumentation only.
+                                    let (vel_s, dur_s) = match arg.find(',') {
+                                        Some(idx) => (&arg[..idx], barefoc_commander::parse_f32(&arg[idx + 1..]).unwrap_or(20.0)),
+                                        None => (arg, 20.0),
+                                    };
+                                    let vel_mech = barefoc_commander::parse_f32(vel_s).unwrap_or(70.0);
+                                    let dur_s = dur_s.clamp(2.0, 120.0);
+                                    driver.enable();
+                                    low_side_adc.init();
+                                    low_side_adc.calibrate_zero_offsets(16);
+                                    // Direction measure (alpha/beta pulses with retry:
+                                    // a weak pulse against a detent leaves da~=0 and
+                                    // silently flips the sign for the whole run).
+                                    let sdir = {
+                                        use barefoc_core::traits::sensor::Sensor as _;
+                                        let mut va = (voltage_limit * 0.5).min(0.8);
+                                        let mut sd = -1.0f32;
+                                        let mut da = 0.0f32;
+                                        for _attempt in 0..3u32 {
+                                            barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, va, 0.0);
+                                            embassy_time::Timer::after_millis(250).await;
+                                            encoder.update(clock);
+                                            let a0 = encoder.get_angle();
+                                            barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, 0.0, va);
+                                            embassy_time::Timer::after_millis(250).await;
+                                            encoder.update(clock);
+                                            let a1 = encoder.get_angle();
+                                            da = a1 - a0;
+                                            if da > core::f32::consts::PI { da -= core::f32::consts::TAU; }
+                                            if da < -core::f32::consts::PI { da += core::f32::consts::TAU; }
+                                            if da.abs() > 0.03 {
+                                                sd = if da >= 0.0 { 1.0f32 } else { -1.0f32 };
+                                                break;
+                                            }
+                                            va = (va * 1.4).min(1.6);
+                                        }
+                                        rprintln!("[AM32] dir_sign={} da={}deg", sd as i32, da.to_degrees() as i32);
+                                        sd
+                                    };
+                                    // Phase 1: stepped breakaway (proven on the geared
+                                    // rotor): rotating fixed vector, dwell 120ms -> 10ms.
+                                    // Phase 2: trapezoidal BEMF closed loop; detector
+                                    // seeded from the known stepped field sector/interval,
+                                    // then pure zero-crossing timing (AM32-style).
+                                    let target_elec = sdir * vel_mech * pole_pairs;
+                                    let dir_step = if target_elec >= 0.0 { 1.0f32 } else { -1.0f32 };
+                                    let t_start = barefoc_core::common::time::Clock::now_us(clock);
+                                    let ramp_s = (dur_s * 0.75).clamp(4.0, 20.0);
+                                    let v_step = (voltage_limit * 0.5).min(0.6).max(0.2);
+                                    let mut ea_last = 0.0f32;
+                                    let mut step_i = 0u32;
+                                    loop {
+                                        let now_us = barefoc_core::common::time::Clock::now_us(clock);
+                                        let elapsed = now_us.saturating_sub(t_start) as f32 * 1.0e-6;
+                                        if elapsed >= ramp_s { break; }
+                                        let frac = (elapsed / ramp_s).clamp(0.0, 1.0);
+                                        let dwell_ms = 120.0 + (10.0 - 120.0) * frac;
+                                        let ea = barefoc_core::math::normalize_angle(
+                                            dir_step * (step_i as f32) * core::f32::consts::FRAC_PI_6,
+                                        );
+                                        ea_last = ea;
+                                        let (se, ce) = barefoc_core::math::sincos(ea);
+                                        barefoc_core::motor::drive_alpha_beta_voltage(
+                                            &mut driver, ce * v_step, se * v_step,
+                                        );
+                                        let substeps = ((dwell_ms * 20.0) as u32).max(20);
+                                        for _ in 0..substeps {
+                                            let _ = low_side_adc.wait_sample(20_000);
+                                        }
+                                        if step_i % 32 == 0 {
+                                            use barefoc_core::traits::sensor::Sensor as _;
+                                            encoder.update(clock);
+                                            let ph = low_side_adc.wait_sample(20_000).map(|s| s.ph_v).unwrap_or([0.0; 3]);
+                                            rprintln!("[AM32] step ea={}deg mt={}deg dwell={}ms ph={}mV,{}mV,{}mV",
+                                                ea.to_degrees() as i32,
+                                                encoder.get_angle().to_degrees() as i32,
+                                                dwell_ms as i32,
+                                                (ph[0] * 1000.0) as i32, (ph[1] * 1000.0) as i32, (ph[2] * 1000.0) as i32);
+                                        }
+                                        step_i += 1;
+                                    }
+                                    // Seed detector from stepped field state.
+                                    let mut det_cfg = barefoc_core::motor::BemfConfig::default();
+                                    det_cfg.timing_advance_deg = 25.0;
+                                    // Handover at ~500+ elec rad/s after the open-loop
+                                    // trap ramp: BEMF diff peaks at >90 mV there, well
+                                    // above quantization/hysteresis. Default 20 mV
+                                    // hysteresis never triggers at stepped-phase speeds.
+                                    det_cfg.hysteresis_v = 0.003;
+                                    det_cfg.bemf_timeout_us = 80_000;
+                                    det_cfg.filter_samples = 10;
+                                    det_cfg.blanking_fraction = 0.5;
+                                    det_cfg.csa_demag_arming_enabled = false;
+                                    let mut det = barefoc_core::motor::BemfZeroCrossDetector::new(det_cfg);
+                                    // Seed sector from the stepped field angle (known
+                                    // exactly; rotor lag is a fraction of a sector while
+                                    // tracking). Encoder seeding would need the unknown
+                                    // magnet alignment offset and mis-seeds randomly.
+                                    let sector0 = (((ea_last / core::f32::consts::FRAC_PI_3) + 0.5) as i32)
+                                        .rem_euclid(6) as u8;
+                                    // Phase 2: open-loop trapezoidal ramp (AM32-style
+                                    // pre-BEMF acceleration) with encoder-gated sector
+                                    // advance (development aid): the field clock advances
+                                    // only once the measured rotor has followed the
+                                    // previous sector (30 ms timeout per sector), so the
+                                    // rotor is guaranteed aligned with the field sector
+                                    // at every advance and at handover. The interval
+                                    // between gated advances ramps 20 ms -> 2.2 ms as
+                                    // tracking is confirmed over 10-sector windows.
+                                    // Detector runs in shadow throughout (trap drive
+                                    // really floats the phase) and is NOT re-seeded.
+                                    let oo_start = barefoc_core::common::time::Clock::now_us(clock);
+                                    det.reset(sector0, dir_step > 0.0, oo_start as u64, 20_000);
+                                    let oo_dur = (dur_s * 0.35).clamp(3.0, 15.0);
+                                    let mut oo_count: i32 = sector0 as i32;
+                                    let mut oo_interval_us: u64 = 20_000;
+                                    let mut oo_next_us: u64 = oo_start as u64 + oo_interval_us;
+                                    let mut frac_oo = 0.0f32;
+                                    let mut oo_last_enc_pos = {
+                                        use barefoc_core::traits::sensor::Sensor as _;
+                                        encoder.update(clock);
+                                        encoder.get_angle()
+                                    };
+                                    let mut oo_last_enc_us: u32 = barefoc_core::common::time::Clock::now_us(clock);
+                                    let mut oo_rotor_sum = 0.0f32;
+                                    let mut oo_anchor_pos = oo_last_enc_pos;
+                                    let mut oo_anchor_count: i32 = oo_count;
+                                    loop {
+                                        let now_us = barefoc_core::common::time::Clock::now_us(clock);
+                                        let el = now_us.saturating_sub(oo_start) as f32 * 1.0e-6;
+                                        if el >= oo_dur * 2.0 || frac_oo >= 1.0 { break; }
+                                        // Accumulate unwrapped rotor motion (elec, field dir).
+                                        if now_us.saturating_sub(oo_last_enc_us) >= 1_000 {
+                                            use barefoc_core::traits::sensor::Sensor as _;
+                                            encoder.update(clock);
+                                            let pos = encoder.get_angle();
+                                            let mut dpos = pos - oo_last_enc_pos;
+                                            while dpos > core::f32::consts::PI { dpos -= core::f32::consts::TAU; }
+                                            while dpos < -core::f32::consts::PI { dpos += core::f32::consts::TAU; }
+                                            // Positive when tracking: dpos sign = vel sign,
+                                            // dir_step = sdir*vel sign -> multiply by sdir.
+                                            oo_rotor_sum += dpos * pole_pairs * dir_step * sdir;
+                                            oo_last_enc_pos = pos;
+                                            oo_last_enc_us = now_us;
+                                        }
+                                        let gate_open = oo_rotor_sum > 0.8 * core::f32::consts::FRAC_PI_3;
+                                        let timed_out = now_us as u64 >= oo_next_us + 30_000;
+                                        if now_us as u64 >= oo_next_us && (gate_open || timed_out) {
+                                            oo_count += if dir_step > 0.0 { 1 } else { -1 };
+                                            oo_rotor_sum = 0.0;
+                                            oo_interval_us = (20_000.0 + (2_200.0 - 20_000.0) * frac_oo) as u64;
+                                            oo_next_us = now_us as u64 + oo_interval_us;
+                                            if (oo_count - oo_anchor_count).abs() >= 10 {
+                                                use barefoc_core::traits::sensor::Sensor as _;
+                                                encoder.update(clock);
+                                                let pos = encoder.get_angle();
+                                                let mut dpos = pos - oo_anchor_pos;
+                                                while dpos > core::f32::consts::PI { dpos -= core::f32::consts::TAU; }
+                                                while dpos < -core::f32::consts::PI { dpos += core::f32::consts::TAU; }
+                                                let rotor_elec_delta = dpos * pole_pairs * dir_step * sdir;
+                                                let field_delta = 10.0 * core::f32::consts::FRAC_PI_3;
+                                                if rotor_elec_delta > 0.6 * field_delta {
+                                                    frac_oo = (frac_oo + 0.05).clamp(0.0, 1.0);
+                                                }
+                                                rprintln!("[AM32] oo frac={} field={} rotor_delta={} det_sec={} zc={}",
+                                                    frac_oo,
+                                                    (core::f32::consts::FRAC_PI_3 / (oo_interval_us as f32 * 1.0e-6)) as i32,
+                                                    rotor_elec_delta as i32,
+                                                    det.sector(),
+                                                    det.zc_count());
+                                                oo_anchor_pos = pos;
+                                                oo_anchor_count = oo_count;
+                                            }
+                                        }
+                                        let oo_sector = oo_count.rem_euclid(6);
+                                        let out = barefoc_core::motor::SensorlessOutput {
+                                            state: barefoc_core::motor::SensorlessState::BemfClosedLoop,
+                                            modulation: barefoc_core::motor::enums::FOCModulationType::Trapezoid_120,
+                                            phases_enabled: true,
+                                            electrical_angle: (oo_sector as f32) * core::f32::consts::FRAC_PI_3,
+                                            uq: 1.2 * dir_step,
+                                            ud: 0.0,
+                                            sector: oo_sector as u8,
+                                            estimated_elec_velocity_rad_s: dir_step * (core::f32::consts::FRAC_PI_3 / (oo_interval_us as f32 * 1.0e-6)),
+                                        };
+                                        barefoc_core::motor::drive_sensorless_output(&mut driver, &out);
+                                        if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                            // Shadow-feed the detector with the FIELD's
+                                            // floating phase (trap drive really floats it):
+                                            // if the rotor tracks the field clock, ZCs land
+                                            // in the expected sector/edge and the detector
+                                            // stays aligned without any re-seeding.
+                                            let fi = [0usize, 2, 1, 0, 2, 1][(oo_sector % 6) as usize];
+                                            let common_v = (s.ph_v[0] + s.ph_v[1] + s.ph_v[2]) / 3.0;
+                                            let now_u = barefoc_core::common::time::Clock::now_us(clock);
+                                            let _ = det.update_sample_with_current(now_u as u64, Some((s.ph_v[fi], common_v)), Some(s.i_float_a));
+                                        }
+                                    }
+                                    // Final seed at ramp end with a fresh timestamp and
+                                    // timeout scaled to the handover interval (fixed 80 ms
+                                    // would fire before the first ZC could ever confirm).
+                                    det_cfg.bemf_timeout_us = (oo_interval_us as u32 * 7).max(25_000);
+                                    let det_zc_at_handover = det.zc_count();
+                                    let mut det = barefoc_core::motor::BemfZeroCrossDetector::new(det_cfg);
+                                    let now_end = barefoc_core::common::time::Clock::now_us(clock) as u64;
+                                    det.reset(oo_count.rem_euclid(6) as u8, dir_step > 0.0, now_end, oo_interval_us as u32);
+                                    rprintln!("[AM32] open-loop done count={} sector={} interval={}us shadow_zc={} -> BEMF loop tgt={}",
+                                        oo_count, oo_count.rem_euclid(6), oo_interval_us, det_zc_at_handover, target_elec as i32);
+                                    // Phase 2: BEMF zero-crossing commutation.
+                                    let mut uq_pi = 0.75 * dir_step;
+                                    let mut tick_a = 0u32;
+                                    let mut enc_prev_us_a: u32 = 0;
+                                    let mut enc_prev_pos_a = 0.0f32;
+                                    let mut mt_vel_a = 0.0f32;
+                                    let mut faulted = false;
+                                    let mut last_ph_v_a = [0.0f32; 3];
+                                    let mut last_common_a = 0.0f32;
+                                    let mut last_ph_float_a = 0.0f32;
+                                    loop {
+                                        let now_us = barefoc_core::common::time::Clock::now_us(clock);
+                                        if now_us.saturating_sub(t_start) as f32 * 1.0e-6 > dur_s { break; }
+                                        let fi_aim = match det.floating_phase() {
+                                            barefoc_core::motor::FloatingPhase::PhaseA => 0u8,
+                                            barefoc_core::motor::FloatingPhase::PhaseB => 1u8,
+                                            _ => 2u8,
+                                        };
+                                        low_side_adc.set_injected_phx(fi_aim);
+                                        if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                            last_ph_float_a = s.ph_float_v;
+                                            // Voltage feed from the regular OC5 frame slot
+                                            // (quiet mid-ramp instant; injected slot at the
+                                            // TRGO peak sits on the switching edge and
+                                            // self-triggers). i_float_a still comes from
+                                            // the aimed injected slot for demag arming.
+                                            let fi = fi_aim as usize;
+                                            let ph3 = low_side_adc.sample_ph3_now();
+                                            let common_v = (ph3[0] + ph3[1] + ph3[2]) / 3.0;
+                                            last_ph_v_a = ph3;
+                                            last_common_a = common_v;
+                                            let ev = det.update_sample_with_current(now_us as u64, Some((ph3[fi], common_v)), Some(s.i_float_a));
+                                            if matches!(ev, barefoc_core::motor::BemfStepEvent::Fault(_)) {
+                                                faulted = true;
+                                                break;
+                                            }
+                                            let est_vel = det.estimated_electrical_velocity();
+                                            let est_clamped = est_vel.clamp(
+                                                f32::min(0.0, target_elec * 1.3),
+                                                f32::max(0.0, target_elec * 1.3),
+                                            );
+                                            let verr = target_elec - est_clamped;
+                                            uq_pi = (uq_pi + 0.0005 * verr * 50e-6).clamp(-2.5, 2.5);
+                                            let uq_cmd = (0.0003 * verr + uq_pi).clamp(-2.5, 2.5);
+                                            let out = barefoc_core::motor::SensorlessOutput {
+                                                state: barefoc_core::motor::SensorlessState::BemfClosedLoop,
+                                                modulation: barefoc_core::motor::enums::FOCModulationType::Trapezoid_120,
+                                                phases_enabled: true,
+                                                electrical_angle: det.sector_electrical_angle(),
+                                                uq: uq_cmd,
+                                                ud: 0.0,
+                                                sector: det.sector(),
+                                                estimated_elec_velocity_rad_s: est_vel,
+                                            };
+                                            barefoc_core::motor::drive_sensorless_output(&mut driver, &out);
+                                            tick_a += 1;
+                                            if tick_a % 2000 == 0 {
+                                                use barefoc_core::traits::sensor::Sensor as _;
+                                                encoder.update(clock);
+                                                let pos = encoder.get_angle();
+                                                if enc_prev_us_a != 0 && now_us > enc_prev_us_a {
+                                                    let dt_s = (now_us - enc_prev_us_a) as f32 * 1.0e-6;
+                                                    let mut dpos = pos - enc_prev_pos_a;
+                                                    if dpos > core::f32::consts::PI { dpos -= core::f32::consts::TAU; }
+                                                    if dpos < -core::f32::consts::PI { dpos += core::f32::consts::TAU; }
+                                                    mt_vel_a = mt_vel_a * 0.92 + (dpos / dt_s) * 0.08;
+                                                }
+                                                enc_prev_us_a = now_us;
+                                                enc_prev_pos_a = pos;
+                                                let mt_el = barefoc_core::math::normalize_angle(pos * pole_pairs);
+                                                let mut e_err = (sdir * out.electrical_angle) - mt_el;
+                                                if e_err > core::f32::consts::PI { e_err -= core::f32::consts::TAU; }
+                                                if e_err < -core::f32::consts::PI { e_err += core::f32::consts::TAU; }
+                                                rprintln!("[AM32] sec={} west={} mt_rpm={} err={} uq={}mV zc={} ph={}cm={}df={}",
+                                                    out.sector, est_vel as i32,
+                                                    (mt_vel_a * 30.0 / core::f32::consts::PI) as i32,
+                                                    e_err.to_degrees() as i32, (out.uq * 1000.0) as i32,
+                                                    det.zc_count(),
+                                                    (last_ph_float_a * 1000.0) as i32,
+                                                    (last_common_a * 1000.0) as i32,
+                                                    ((last_ph_float_a - last_common_a) * 1000.0) as i32);
+                                            }
+                                        }
+                                    }
+                                    if faulted {
+                                        rprintln!("[AM32] BEMF desync fault");
+                                    }
+                                    driver.disable();
+                                    rprintln!("[AM32] done");
                                 }
                                 b'E' => {
                                     let (vel_s, dur_s) = match arg.find(',') {

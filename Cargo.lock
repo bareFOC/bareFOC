@@ -215,6 +215,7 @@ dependencies = [
  "critical-section",
  "dsp-fixedpoint",
  "embassy-stm32",
+ "embedded-can",
  "embedded-hal 1.0.0",
  "libm",
 ]
@@ -946,6 +947,7 @@ version = "0.1.0"
 dependencies = [
  "barefoc-core",
  "embedded-hal 1.0.0",
+ "embedded-hal-async",
  "libm",
 ]
 
@@ -1272,6 +1274,7 @@ version = "0.1.0"
 dependencies = [
  "barefoc-core",
  "embedded-hal 1.0.0",
+ "embedded-hal-async",
  "libm",
 ]
 

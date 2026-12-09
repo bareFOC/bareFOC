@@ -951,12 +951,19 @@ mod dc_only {
                         DcCalibCommandAction::StartPerimeterSweep => {
                             if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, Some(i)) {
                                 let use_joint_sensor = sensor_map[ia] == sensor_map[ib];
-                                let has_cs = [ia, ib].iter().all(|&idx| {
-                                    motors[idx]
-                                        .current_sense()
-                                        .map(|cs| cs.has_current_sense())
-                                        .unwrap_or(false)
-                                });
+                                let has_cs = if cfg!(has_dc) {
+                                    // Unipolar DRV8411A IPROPI current mirrors cannot regulate
+                                    // negative currents and calib_max_current (0.5 A) is below
+                                    // tendon/gearbox stiction; use symmetric voltage-mode probing.
+                                    false
+                                } else {
+                                    [ia, ib].iter().all(|&idx| {
+                                        motors[idx]
+                                            .current_sense()
+                                            .map(|cs| cs.has_current_sense())
+                                            .unwrap_or(false)
+                                    })
+                                };
                                 let pair_cur = motor_states[ia]
                                     .current_limit
                                     .min(motor_states[ib].current_limit);
@@ -973,11 +980,22 @@ mod dc_only {
                                 let max_volt_v = plan.probe_voltage_v;
                                 calib2d.config.probe_current_a = plan.probe_current_a;
                                 calib2d.config.probe_voltage_v = plan.probe_voltage_v;
-                                calib2d.config.probe_limit = plan.probe_limit;
-                                let probe_lim = plan.probe_limit;
+                                let probe_lim = if cfg!(has_dc) {
+                                    plan.probe_voltage_v
+                                } else {
+                                    plan.probe_limit
+                                };
+                                calib2d.config.probe_limit = probe_lim;
                                 calib2d.config.sweep_velocity = 0.8;
                                 calib2d.config.stall_confirm_samples = 150;
                                 calib2d.config.max_radius = 2.0;
+                                if cfg!(has_dc) {
+                                    // TMAG5273 3D Hall noise/EMI under PWM (~0.3-0.5 deg over 32 ms)
+                                    // exceeds the default 0.0625 rad/s tap_v_low; raise threshold and
+                                    // use a 30 ms confirm window so angle-only tap detection fires cleanly.
+                                    calib2d.config.stall_vel_threshold = 0.85;
+                                    calib2d.config.stall_confirm_samples = 20;
+                                }
                                 unwrap_2dof.reset();
                                 let init_m = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
                                 let _ = calib2d.handle_command(CalibCommand::StartAutonomous2D);
@@ -1256,7 +1274,7 @@ mod dc_only {
                         // loss: reads succeed, conversions stopped).
                         let fault = sensor.consecutive_errors() >= 3
                             || (has_sensor && mag_xyz[0][3] == 0.0);
-                        if fault && loop_count & 0x3FF == 0 {
+                        if fault && loop_count & 0x7F == 0 {
                             let _ = i2c1_bus.recover_bus();
                             // Rewrite cached TMAG configuration: a brownout
                             // POR resets device registers while the driver
@@ -1264,6 +1282,7 @@ mod dc_only {
                             // conversions until reconfigured).
                             if let Some(sensor) = mot.sensor_mut() {
                                 let _ = sensor.recover();
+                                let _ = sensor.apply_sensor_config(last_sensor_cfg);
                             }
                         }
                     }
@@ -1372,7 +1391,7 @@ mod dc_only {
                                 .unwrap_or(false);
                             #[cfg(not(kinematics_2dof))]
                             let is_2dof_sensor = i == 0;
-                            if coupling_mask != 0 && is_2dof_sensor {
+                            if coupling_mask != 0 && is_2dof_sensor && xyz[3] < 75.0 {
                                 let mag = tmag_rs::MagneticField3D::new(xyz[0], xyz[1], xyz[2]);
                                 if let Some(angles) = mag.plane_angles_guarded(
                                     tmag_rs::MagneticField3D::DEFAULT_MIN_MAGNITUDE_MT,
@@ -1408,31 +1427,32 @@ mod dc_only {
             }
 
             #[cfg(kinematics_2dof)]
-            if coupling_mask != 0
-                && !calib2d.is_star_scan_active()
-                && !calib2d.is_perimeter_sweep_active()
-                && !calib2d.is_freedrive_active()
-            {
+            if coupling_mask != 0 {
                 if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, None) {
-                    let raw_target = [
-                        joint_targets[0],
-                        joint_targets.get(1).copied().unwrap_or(0.0),
-                    ];
-                    let clamped = if boundary_lut.enabled {
-                        boundary_lut.clamp(raw_target)
-                    } else {
-                        raw_target
-                    };
-                    #[cfg(has_dc)]
-                    if motor_states[ia].controller_mode == 2 {
-                        assembly.joint_deadband = 0.04;
-                        assembly.stiction_ff = 3.2;
-                    } else {
-                        assembly.joint_deadband = 0.0;
-                        assembly.stiction_ff = 0.0;
+                    if !calib2d.is_star_scan_active()
+                        && !calib2d.is_perimeter_sweep_active()
+                        && !calib2d.is_freedrive_active()
+                    {
+                        let raw_target = [
+                            joint_targets[0],
+                            joint_targets.get(1).copied().unwrap_or(0.0),
+                        ];
+                        let clamped = if boundary_lut.enabled {
+                            boundary_lut.clamp(raw_target)
+                        } else {
+                            raw_target
+                        };
+                        #[cfg(has_dc)]
+                        if motor_states[ia].controller_mode == 2 {
+                            assembly.joint_deadband = 0.04;
+                            assembly.stiction_ff = 3.2;
+                        } else {
+                            assembly.joint_deadband = 0.0;
+                            assembly.stiction_ff = 0.0;
+                        }
+                        assembly.set_joint_target(ia, clamped[0]);
+                        assembly.set_joint_target(ib, clamped[1]);
                     }
-                    assembly.set_joint_target(ia, clamped[0]);
-                    assembly.set_joint_target(ib, clamped[1]);
                     assembly.set_2dof_joint_angles(ia, ib, last_2dof_angles, last_2dof_vel);
                 }
             }
@@ -1449,14 +1469,18 @@ mod dc_only {
                     // per-motor active current limits (probe ceiling while a
                     // sweep is active). No current sense on either axis
                     // selects the calibrator's angle-only tap mode.
-                    let has_cs_pair = motors[ia]
-                        .current_sense()
-                        .map(|cs| cs.has_current_sense())
-                        .unwrap_or(false)
-                        && motors[ib]
+                    let has_cs_pair = if cfg!(has_dc) {
+                        false
+                    } else {
+                        motors[ia]
                             .current_sense()
                             .map(|cs| cs.has_current_sense())
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                            && motors[ib]
+                                .current_sense()
+                                .map(|cs| cs.has_current_sense())
+                                .unwrap_or(false)
+                    };
                     let calib_currents = [last_currents_a[ia], last_currents_a[ib]];
                     let calib_current_limits = if has_cs_pair {
                         [motors[ia].current_limit, motors[ib].current_limit]

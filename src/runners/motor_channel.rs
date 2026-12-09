@@ -132,12 +132,11 @@ macro_rules! assemble_motor_channels {
                     // Sample regular PH_x frame mid-active-vector (OC5 @ ARR/2):
                     // the only instant a tri-stated phase shows its BEMF.
                     regular_trigger_oc5_mid: true,
-                    // Coherent [COMMON, PH_aimed] pair at OC5 (PWM_ON center):
-                    // injected @TRGO clips negative BEMF at ADC 0 (V0 valley).
-                    // DISABLED 2026-12-09: pair frame stayed stale from init
-                    // (OC5 hardware trigger path suspect — rotation mode
-                    // masked it via software ADSTART kicks). Re-enable after
-                    // trigger verification (see report S9.10).
+                    // Coherent pair capture (OC5 [COMMON, PH_aim]) implemented
+                    // in HAL but DISABLED: poll-model two-stage capture misses
+                    // the SQ1 EOC window systematically (frame stale on bench);
+                    // needs IRQ/DMA capture — see report S9.11. TRGO2 rotation
+                    // feed restored below.
                     regular_bemf_pair: false,
                     ..Default::default()
                 },
@@ -420,6 +419,44 @@ macro_rules! assemble_motor_channels {
                                     if let Ok(v) = barefoc_commander::parse_f32(arg) {
                                         enc_zero_el = barefoc_core::math::normalize_angle(v.to_radians());
                                         rprintln!("[CMD] enc_zero_el={}", enc_zero_el.to_degrees() as i32);
+                                    }
+                                }
+                                b'J' => {
+                                    // Onboard ADC diagnostic (no scope/meter):
+                                    // 1) OC5 hardware-trigger activity: count regular
+                                    //    EOS/EOC edges over 2000 TIM1 periods with no
+                                    //    software ADSTART kicks (init does one kick).
+                                    //    ~2000 edges @20kHz = HW trigger alive; ~0 = dead.
+                                    // 2) DC step anchor for CSA gain: 300 ms alpha
+                                    //    vector 1.2 V; read PSU average amps during the
+                                    //    pulse -> true phase current via duty weighting,
+                                    //    compare with firmware i_abc to extract gain x.
+                                    driver.disable();
+                                    low_side_adc.init();
+                                    let (eos, eoc, ovf, mms, mms2, oc5m, ccr5, arr, exten, extsel, cc5e) =
+                                        low_side_adc.diag_regular_trigger(2000);
+                                    rprintln!("[J] trig eos={} eoc={} periods={} mms={} mms2={} oc5m={} cc5e={} ccr5={} arr={} exten={} extsel={}",
+                                        eos, eoc, ovf, mms, mms2, oc5m, cc5e, ccr5, arr, exten, extsel);
+                                    driver.enable();
+                                    low_side_adc.calibrate_zero_offsets(16);
+                                    barefoc_core::motor::drive_alpha_beta_voltage(&mut driver, 1.2, 0.0);
+                                    let mut acc = (0.0f32, 0.0f32, 0.0f32);
+                                    let mut n = 0u32;
+                                    let j_start = barefoc_core::common::time::Clock::now_us(clock);
+                                    while barefoc_core::common::time::Clock::now_us(clock).saturating_sub(j_start) < 300_000 {
+                                        if let Some(s) = low_side_adc.wait_sample(20_000) {
+                                            acc.0 += s.i_abc.0;
+                                            acc.1 += s.i_abc.1;
+                                            acc.2 += s.i_abc.2;
+                                            n += 1;
+                                        }
+                                    }
+                                    driver.disable();
+                                    if n > 0 {
+                                        rprintln!("[J] dc ia={}mA ib={}mA ic={}mA (fw gain 0.25) -- read PSU amps now-ish",
+                                            (acc.0 / n as f32 * 1000.0) as i32,
+                                            (acc.1 / n as f32 * 1000.0) as i32,
+                                            (acc.2 / n as f32 * 1000.0) as i32);
                                     }
                                 }
                                 b'Z' => {

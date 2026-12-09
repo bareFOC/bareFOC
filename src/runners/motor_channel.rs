@@ -132,6 +132,13 @@ macro_rules! assemble_motor_channels {
                     // Sample regular PH_x frame mid-active-vector (OC5 @ ARR/2):
                     // the only instant a tri-stated phase shows its BEMF.
                     regular_trigger_oc5_mid: true,
+                    // Coherent [COMMON, PH_aimed] pair at OC5 (PWM_ON center):
+                    // injected @TRGO clips negative BEMF at ADC 0 (V0 valley).
+                    // DISABLED 2026-12-09: pair frame stayed stale from init
+                    // (OC5 hardware trigger path suspect — rotation mode
+                    // masked it via software ADSTART kicks). Re-enable after
+                    // trigger verification (see report S9.10).
+                    regular_bemf_pair: false,
                     ..Default::default()
                 },
                 barefoc_stm32::foc_adc::SampleProfile::LowSideFoc,
@@ -187,6 +194,33 @@ macro_rules! assemble_motor_channels {
             #[link_section = ".uninit"]
             static mut FLIGHT_REC_MEM: core::mem::MaybeUninit<[u8; FLIGHT_SIZE]> =
                 core::mem::MaybeUninit::uninit();
+            // Open-loop BEMF trace recorder (reviewer §4): 64 samples captured
+            // in .uninit SRAM so RTT ring wrap cannot drop them; read back
+            // over SWD after the run (symbol TRACE_REC_MEM).
+            #[repr(C)]
+            struct TraceSnap {
+                fsec: i16,
+                phf_mv: i16,
+                cm_mv: i16,
+                df_mv: i16,
+                df2_mv: i16,
+                exp_r: i16,
+                arm: i16,
+                fired: i16,
+                mt_el_deg: i16,
+            }
+            #[repr(C)]
+            struct TraceRec {
+                magic: u32,
+                count: u32,
+                entries: [TraceSnap; 64],
+            }
+            const TRACE_SIZE: usize = core::mem::size_of::<TraceRec>();
+            #[link_section = ".uninit"]
+            static mut TRACE_REC_MEM: core::mem::MaybeUninit<[u8; TRACE_SIZE]> =
+                core::mem::MaybeUninit::uninit();
+            // SAFETY: Single-threaded Embassy main task owns TRACE_REC_MEM in .uninit SRAM.
+            let trace_rec = unsafe { &mut *(core::ptr::addr_of_mut!(TRACE_REC_MEM) as *mut TraceRec) };
             // SAFETY: Single-threaded Embassy main task owns FLIGHT_REC_MEM in .uninit SRAM.
             let flight = unsafe { &mut *(core::ptr::addr_of_mut!(FLIGHT_REC_MEM) as *mut FlightRec) };
             if flight.magic == 0x4F52_5447 && flight.count > 0 && flight.count <= 64 {
@@ -200,6 +234,18 @@ macro_rules! assemble_motor_channels {
                     );
                 }
                 flight.magic = 0;
+            }
+            if trace_rec.magic == 0x5452_4143 && trace_rec.count > 0 && trace_rec.count <= 64 {
+                let n = trace_rec.count as usize;
+                rprintln!("[TRACE] dumping {} samples from previous run:", n);
+                for idx in 0..n {
+                    let s = &trace_rec.entries[idx];
+                    rprintln!(
+                        "[TRACE {}] fsec={} phf={} cm={} df={} df2={} expR={} arm={} fired={} mt_el={}",
+                        idx, s.fsec, s.phf_mv, s.cm_mv, s.df_mv, s.df2_mv, s.exp_r, s.arm, s.fired, s.mt_el_deg
+                    );
+                }
+                trace_rec.magic = 0;
             }
 
             let mut armed = false;
@@ -1143,6 +1189,8 @@ macro_rules! assemble_motor_channels {
                                     };
                                     let vel_mech = barefoc_commander::parse_f32(vel_s).unwrap_or(70.0);
                                     let dur_s = dur_s.clamp(2.0, 120.0);
+                                    trace_rec.count = 0;
+                                    trace_rec.magic = 0x5452_4143;
                                     driver.enable();
                                     low_side_adc.init();
                                     low_side_adc.calibrate_zero_offsets(16);
@@ -1341,7 +1389,9 @@ macro_rules! assemble_motor_channels {
                                             // in the expected sector/edge and the detector
                                             // stays aligned without any re-seeding.
                                             let fi = [0usize, 2, 1, 0, 2, 1][(oo_sector % 6) as usize];
-                                            let common_v = (s.ph_v[0] + s.ph_v[1] + s.ph_v[2]) / 3.0;
+                                            // Pair mode: s.common_v is the same-instant
+                                            // COMMON paired with s.ph_v[fi].
+                                            let common_v = s.common_v;
                                             let now_u = barefoc_core::common::time::Clock::now_us(clock);
                                             let _ = det.update_sample_with_current(now_u as u64, Some((s.ph_v[fi], common_v)), Some(s.i_float_a));
                                             trace_tick += 1;
@@ -1363,6 +1413,21 @@ macro_rules! assemble_motor_channels {
                                                     ((s.ph_float_v - common_v) * 1000.0) as i32,
                                                     exp_rising as i32, det.zc_armed() as i32, fired as i32,
                                                     mt_el.to_degrees() as i32);
+                                                if (trace_rec.count as usize) < 64 {
+                                                    let idx = trace_rec.count as usize;
+                                                    trace_rec.entries[idx] = TraceSnap {
+                                                        fsec: oo_sector as i16,
+                                                        phf_mv: (s.ph_float_v * 1000.0) as i16,
+                                                        cm_mv: (common_v * 1000.0) as i16,
+                                                        df_mv: ((s.ph_float_v - s.common_v) * 1000.0) as i16,
+                                                        df2_mv: ((s.ph_float_v - common_v) * 1000.0) as i16,
+                                                        exp_r: exp_rising as i16,
+                                                        arm: det.zc_armed() as i16,
+                                                        fired: fired as i16,
+                                                        mt_el_deg: mt_el.to_degrees() as i16,
+                                                    };
+                                                    trace_rec.count += 1;
+                                                }
                                                 trace_n += 1;
                                                 if trace_n >= 64 {
                                                     skip_bemf = true;
@@ -1422,23 +1487,15 @@ macro_rules! assemble_motor_channels {
                                             // self-triggers). i_float_a still comes from
                                             // the aimed injected slot for demag arming.
                                             let fi = fi_aim as usize;
-                                            // Coherent same-instant PH3 feed (BLHeli-style):
-                                            // the TRGO2 rotated frame's COMMON (averaged
-                                            // across PWM instants) injects switching spikes
-                                            // into diff and self-triggers the detector.
-                                            // sample_ph3_now now restores frame mode (HAL fix).
-                                            let ph3 = low_side_adc.sample_ph3_now();
-                                            let common_v = (ph3[0] + ph3[1] + ph3[2]) / 3.0;
-                                            if tick_a < 10 {
-                                                let cm2 = (s.ph_v[0] + s.ph_v[1] + s.ph_v[2]) / 3.0;
-                                                rprintln!("[AM32] t{} fi={} ph3={}mV cm3={}mV trgo2={}mV cm2={}mV",
-                                                    tick_a, fi,
-                                                    (ph3[fi] * 1000.0) as i32, (common_v * 1000.0) as i32,
-                                                    (s.ph_v[fi] * 1000.0) as i32, (cm2 * 1000.0) as i32);
-                                            }
-                                            last_ph_v_a = ph3;
+                                            // Coherent pair feed (regular_bemf_pair):
+                                            // s.ph_v[fi] and s.common_v were converted
+                                            // back-to-back on the same OC5 (PWM_ON
+                                            // center) trigger — mid-rail, no V0 clipping,
+                                            // no rotated-frame COMMON spikes.
+                                            let common_v = s.common_v;
+                                            last_ph_v_a = s.ph_v;
                                             last_common_a = common_v;
-                                            let ev = det.update_sample_with_current(now_us as u64, Some((ph3[fi], common_v)), Some(s.i_float_a));
+                                            let ev = det.update_sample_with_current(now_us as u64, Some((s.ph_v[fi], common_v)), Some(s.i_float_a));
                                             match ev {
                                                 barefoc_core::motor::BemfStepEvent::Commutated { zc_valid: true, .. } => { n_ok += 1; }
                                                 barefoc_core::motor::BemfStepEvent::BlindCommutated { .. } => { n_blind += 1; }

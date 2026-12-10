@@ -1391,7 +1391,9 @@ mod dc_only {
                                 .unwrap_or(false);
                             #[cfg(not(kinematics_2dof))]
                             let is_2dof_sensor = i == 0;
-                            if coupling_mask != 0 && is_2dof_sensor && xyz[3] < 75.0 {
+                            let same_xyz = (xyz[0] - xyz[1]).abs() < 1e-3
+                                && (xyz[1] - xyz[2]).abs() < 1e-3;
+                            if coupling_mask != 0 && is_2dof_sensor && xyz[3] < 75.0 && !same_xyz {
                                 let mag = tmag_rs::MagneticField3D::new(xyz[0], xyz[1], xyz[2]);
                                 if let Some(angles) = mag.plane_angles_guarded(
                                     tmag_rs::MagneticField3D::DEFAULT_MIN_MAGNITUDE_MT,

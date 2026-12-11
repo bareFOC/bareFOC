@@ -179,8 +179,13 @@ mod dc_only {
     };
     use crate::runners::commands::handle_unified_command;
 
+    #[cfg(not(has_sensor_dma))]
     static mut SENSOR_I2C_BUS: core::mem::MaybeUninit<RefCell<I2c<'static, Blocking, Master>>> =
         core::mem::MaybeUninit::uninit();
+    #[cfg(has_sensor_dma)]
+    static mut SENSOR_I2C_BUS: core::mem::MaybeUninit<
+        RefCell<I2c<'static, embassy_stm32::mode::Async, Master>>,
+    > = core::mem::MaybeUninit::uninit();
     static mut MOTORS_STORE: core::mem::MaybeUninit<[DCMotorType; N_MOTORS]> =
         core::mem::MaybeUninit::uninit();
     // Sensors are built directly into this static (never a stack array):
@@ -448,7 +453,7 @@ mod dc_only {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn init_board_and_motors(
+    async fn init_board_and_motors(
         gd: crate::bsp::embassy_bsp::DcMotorDriverPeripherals,
         vbus_adc: crate::bsp::embassy_bsp::VbusAdcPeripherals,
         sbus: crate::bsp::embassy_bsp::SensorBusPeripherals,
@@ -517,7 +522,18 @@ mod dc_only {
         // motor loop (frozen telemetry). 10 ms >> a 6-byte burst at
         // 400 kHz (~0.2 ms) while bounding wedge stalls.
         i2c_cfg.timeout = Duration::from_millis(10);
+        #[cfg(not(has_sensor_dma))]
         let i2c1 = I2c::new_blocking(sbus.bus, sbus.scl, sbus.sda, i2c_cfg);
+        #[cfg(has_sensor_dma)]
+        let i2c1 = I2c::new(
+            sbus.bus,
+            sbus.scl,
+            sbus.sda,
+            sbus.tx_dma,
+            sbus.rx_dma,
+            crate::bsp::embassy_bsp::SensorBus0Irqs,
+            i2c_cfg,
+        );
         let mut i2c1_bus = Stm32I2cBusControl::new(
             crate::bsp::embassy_bsp::SENSOR_BUS_PAC,
             crate::bsp::SYSTEM_CLOCK_HZ,
@@ -530,7 +546,15 @@ mod dc_only {
         });
 
         // SAFETY: `SENSOR_I2C_BUS` is initialized once here before any `SharedI2cDevice` is created.
+        #[cfg(not(has_sensor_dma))]
         let shared_i2c: &'static RefCell<I2c<'static, Blocking, Master>> = unsafe {
+            let ptr = (*core::ptr::addr_of_mut!(SENSOR_I2C_BUS)).as_mut_ptr();
+            ptr.write(RefCell::new(i2c1));
+            &*ptr
+        };
+        // SAFETY: `SENSOR_I2C_BUS` is initialized once here before any `SharedI2cDevice` is created.
+        #[cfg(has_sensor_dma)]
+        let shared_i2c: &'static RefCell<I2c<'static, embassy_stm32::mode::Async, Master>> = unsafe {
             let ptr = (*core::ptr::addr_of_mut!(SENSOR_I2C_BUS)).as_mut_ptr();
             ptr.write(RefCell::new(i2c1));
             &*ptr
@@ -541,6 +565,7 @@ mod dc_only {
         // SAFETY: SENSOR_STORE is written exactly once below, before any read.
         let slot_sensors_ptr =
             unsafe { (*core::ptr::addr_of_mut!(SENSOR_STORE)).as_mut_ptr() };
+        #[cfg(not(has_sensor_dma))]
         SHARED_CONTROL_TABLE.lock(|ct| {
             let table = ct.borrow();
             for slot_idx in 0..N_SENSORS {
@@ -565,6 +590,34 @@ mod dc_only {
                 }
             }
         });
+        #[cfg(has_sensor_dma)]
+        {
+            // The async factory awaits device configuration, so it cannot run
+            // inside the mutex closure. ControlTable is Copy: snapshot it.
+            let table = SHARED_CONTROL_TABLE.lock(|ct| *ct.borrow());
+            for slot_idx in 0..N_SENSORS {
+                let sensor = DcSensor::build_from_control_table_async(
+                    slot_idx,
+                    &table,
+                    Some(crate::hal::SharedI2cDevice::new(shared_i2c)),
+                    None,
+                )
+                .await;
+                let opt = if matches!(sensor, DcSensor::Fallback(_)) {
+                    None
+                } else {
+                    Some(sensor)
+                };
+                // SAFETY: slot_sensors_ptr points at SENSOR_STORE element
+                // slot_idx, written exactly once here before any read.
+                unsafe {
+                    core::ptr::write(
+                        slot_sensors_ptr.cast::<Option<MotorSensorType>>().add(slot_idx),
+                        opt,
+                    );
+                }
+            }
+        }
         let slot_sensors: &mut [Option<MotorSensorType>; N_SENSORS] = unsafe {
             // SAFETY: all elements initialized by the loop above.
             &mut *slot_sensors_ptr
@@ -686,6 +739,8 @@ mod dc_only {
         indicators.init_power_on();
         TMAG_DETECTED.store(has_sensor, Ordering::Relaxed);
         let mut ticker = Ticker::every(Duration::from_millis(1));
+        #[cfg(has_sensor_dma)]
+        let mut sensor_errors = [0u8; N_MOTORS];
         let mut loop_count: u32 = 0;
         let mut active_pwm_freq_hz: u32 = crate::bsp::DRIVER_SLOT_METAS[0].pwm_frequency_hz;
 
@@ -808,6 +863,24 @@ mod dc_only {
                 crate::hal::watchdog_feed();
             }
             loop_count = loop_count.wrapping_add(1);
+
+            // Async DMA acquisition: one bounded await per sensor; the
+            // blocking boards never compile this branch.
+            #[cfg(has_sensor_dma)]
+            {
+                for i in 0..N_MOTORS {
+                    if let Some(sensor) = motors[i].sensor_mut() {
+                        let _ = crate::runners::sensor::read_sensor_async(
+                            sensor,
+                            &mut i2c1_bus,
+                            &CLOCK,
+                            crate::runners::sensor::SENSOR_READ_TIMEOUT_US,
+                            &mut sensor_errors[i],
+                        )
+                        .await;
+                    }
+                }
+            }
 
             if !BOOT_GUARD_CLEARED.load(Ordering::Relaxed)
                 && (I3C_TARGET_ALIVE.load(Ordering::Relaxed) || !cfg!(bus_i3c))
@@ -1806,6 +1879,7 @@ mod dc_only {
                     phase_current_c,
                 );
 
+                #[cfg(not(has_sensor_dma))]
                 if !motors.iter().any(|m| m.enabled != 0)
                     && (crate::runners::board::SCAN_SENSORS_REQUESTED
                         .swap(false, Ordering::Relaxed)
@@ -1855,6 +1929,7 @@ mod dc_only {
                     rprintln!("Scan: {}", count);
                 }
 
+                #[cfg(not(has_sensor_dma))]
                 if crate::runners::board::SENSOR_PROXY_REQUESTED.swap(false, Ordering::AcqRel) {
                     let any_armed = motors.iter().any(|m| m.enabled != 0);
                     let req = SHARED_DC.lock(|dc| dc.borrow().sensor_proxy);
@@ -2062,6 +2137,41 @@ mod dc_only {
         }
     }
 
+    /// Compile-only probe: joins acquisitions on two independent DMA buses.
+    ///
+    /// Exercised by the two-bus test fixture (`has_two_sensor_buses`); the
+    /// production single-bus boards never compile it. Kept as a real function
+    /// over the concrete async sensor/bus types so `cargo check` type-checks
+    /// the `embassy_futures::join` path.
+    #[cfg(all(has_two_sensor_buses, has_sensor_dma))]
+    #[allow(dead_code)]
+    async fn joined_two_bus_probe(
+        a: &mut MotorSensorType,
+        bus_a: &mut Stm32I2cBusControl,
+        b: &mut MotorSensorType,
+        bus_b: &mut Stm32I2cBusControl,
+    ) {
+        let mut err_a = 0u8;
+        let mut err_b = 0u8;
+        let _ = embassy_futures::join::join(
+            crate::runners::sensor::read_sensor_async(
+                a,
+                bus_a,
+                &CLOCK,
+                crate::runners::sensor::SENSOR_READ_TIMEOUT_US,
+                &mut err_a,
+            ),
+            crate::runners::sensor::read_sensor_async(
+                b,
+                bus_b,
+                &CLOCK,
+                crate::runners::sensor::SENSOR_READ_TIMEOUT_US,
+                &mut err_b,
+            ),
+        )
+        .await;
+    }
+
     pub async fn run_dc_only(_spawner: Spawner) {
         unsafe { cortex_m::interrupt::enable() };
         // RTT terminal init is compiled out unless barefoc.cfg declares
@@ -2203,7 +2313,7 @@ mod dc_only {
         }
 
         let (motors_ref, i2c1_bus, has_sensor, vsens_pin) =
-            init_board_and_motors(gd, vbus_adc, sbus, &initial_motors, boot_start);
+            init_board_and_motors(gd, vbus_adc, sbus, &initial_motors, boot_start).await;
         rprintln!("System running.");
         motor_task(
             motors_ref, i2c1_bus, leds, has_sensor, rtt_down, uart, vsens_pin,

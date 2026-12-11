@@ -271,3 +271,19 @@ impl<'a, BUS: embedded_hal::i2c::I2c> embedded_hal::i2c::I2c for SharedI2cDevice
         self.bus.borrow_mut().transaction(address, operations)
     }
 }
+
+/// Async counterpart used by the DMA sensor path (`has_sensor_dma`). The bus
+/// is a `RefCell`, so this is only sound on a single-threaded executor where
+/// the awaited transaction is the only borrower.
+#[cfg(has_sensor_dma)]
+impl<'a, BUS: embedded_hal_async::i2c::I2c> embedded_hal_async::i2c::I2c
+    for SharedI2cDevice<'a, BUS>
+{
+    async fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [embedded_hal::i2c::Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        self.bus.borrow_mut().transaction(address, operations).await
+    }
+}

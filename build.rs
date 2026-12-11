@@ -45,6 +45,7 @@ fn emit_check_cfg() {
         "comm_rtt",
         "has_fault_pin",
         "has_sensor_dma",
+        "has_two_sensor_buses",
     ];
     for cfg in cfgs {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
@@ -149,9 +150,18 @@ fn main() {
     if board
         .communication
         .values()
-        .any(|p| !p.dma_channels().is_empty())
+        .any(|p| !p.dma_channels().is_empty() && p.irq.is_some())
     {
         println!("cargo:rustc-cfg=has_sensor_dma");
+    }
+    if board
+        .communication
+        .values()
+        .filter(|p| !p.dma_channels().is_empty() && p.irq.is_some())
+        .count()
+        >= 2
+    {
+        println!("cargo:rustc-cfg=has_two_sensor_buses");
     }
 
     // Emit primary communication bus capability cfg

@@ -722,10 +722,23 @@ pub static SHARED_DC: Mutex<HostBusRawMutex, RefCell<DcRunnerState<N_MOTORS, N_S
 // ---------------------------------------------------------------------------
 #[cfg(has_dc)]
 #[allow(dead_code)]
+#[cfg(not(has_sensor_dma))]
 pub type DcSensor<I2C> =
     crate::runners::sensor::UniversalSensor<I2C, crate::runners::sensor::NoSpi, EmbassyClock>;
 
 #[cfg(has_dc)]
+#[allow(dead_code)]
+#[cfg(has_sensor_dma)]
+pub type DcSensor<I2C> = crate::runners::sensor::UniversalSensorAsync<
+    I2C,
+    crate::runners::sensor::NoSpiAsync,
+    EmbassyClock,
+>;
+
+#[cfg(all(has_dc, has_sensor_dma))]
+pub type SharedSensorI2c =
+    crate::hal::SharedI2cDevice<'static, I2c<'static, embassy_stm32::mode::Async, Master>>;
+#[cfg(all(has_dc, not(has_sensor_dma)))]
 pub type SharedSensorI2c = crate::hal::SharedI2cDevice<'static, I2c<'static, Blocking, Master>>;
 #[cfg(has_dc)]
 pub type MotorSensorType = DcSensor<SharedSensorI2c>;

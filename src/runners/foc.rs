@@ -1697,6 +1697,13 @@ mod dc_only {
             let bus_voltage = (raw_vsens * 3.3 / 4095.0) * crate::bsp::VBUS_DIVIDER_SCALE;
             let mcu_temp = read_internal_temperature();
             last_bus_voltage = bus_voltage;
+            if bus_voltage >= 3.0 {
+                for m in motors.iter_mut() {
+                    if let Some(drv) = m.driver_mut() {
+                        drv.params_mut().voltage_power_supply = bus_voltage;
+                    }
+                }
+            }
             last_mcu_temp = mcu_temp;
             for i in 0..N_MOTORS {
                 last_currents_a[i] = measured_currents[i] / 1000.0;
@@ -1917,6 +1924,21 @@ mod dc_only {
                     helper.enter(&mut barefoc_stm32::stm32h5::Stm32H5Bootloader::new());
                 }
             });
+
+            // Publish the hot sample lock-free: interrupt-context readers never
+            // take SHARED_DC's critical section for this data.
+            for i in 0..N_MOTORS {
+                crate::runners::board::HOT_STATE.publish(
+                    i,
+                    crate::runners::board::HotSnapshot {
+                        goal_position: motor_states[i].target,
+                        present_position: shaft_angles[i],
+                        present_velocity: shaft_vels[i],
+                        present_current: measured_currents[i],
+                        torque_enable: motors[i].enabled != 0,
+                    },
+                );
+            }
 
             let ct_err = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().hardware_error_status());
             SHARED_DC.lock(|dc| {

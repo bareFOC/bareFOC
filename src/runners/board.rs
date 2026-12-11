@@ -42,6 +42,14 @@ pub static HOST_BUS_LAST_MS: AtomicU32 = AtomicU32::new(0);
 pub static BOOT_GUARD_CLEARED: AtomicBool = AtomicBool::new(false);
 pub static RW_SYNC_NEEDED: AtomicBool = AtomicBool::new(false);
 
+/// Lock-free hot-path setpoint/telemetry sample shared with interrupt readers.
+///
+/// Uses per-motor seqlocks (see `barefoc_core::common::hot_state`) so the FOC
+/// loop can publish without entering a global critical section. Slow
+/// configuration remains under [`SHARED_DC`] / [`SHARED_CONTROL_TABLE`].
+pub use barefoc_core::common::hot_state::{HotSnapshot, HotState};
+pub static HOT_STATE: HotState<N_MOTORS> = HotState::new();
+
 pub static GLOBAL_STORAGE: Mutex<
     ThreadModeRawMutex,
     RefCell<Option<H5FlashStorage<embassy_stm32::flash::Flash<'static, Blocking>>>>,

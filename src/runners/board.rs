@@ -41,6 +41,8 @@ pub static HOST_BUS_SEEN: AtomicBool = AtomicBool::new(false);
 pub static HOST_BUS_LAST_MS: AtomicU32 = AtomicU32::new(0);
 pub static BOOT_GUARD_CLEARED: AtomicBool = AtomicBool::new(false);
 pub static RW_SYNC_NEEDED: AtomicBool = AtomicBool::new(false);
+/// Set by an EXTI fault task when a gate-driver fault edge is observed.
+pub static FAULT_LATCHED: AtomicBool = AtomicBool::new(false);
 
 /// Lock-free hot-path setpoint/telemetry sample shared with interrupt readers.
 ///

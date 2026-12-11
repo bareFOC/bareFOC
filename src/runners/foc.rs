@@ -2031,6 +2031,37 @@ mod dc_only {
         }
     }
 
+    /// Async EXTI fault watcher: on the active fault edge it publishes the
+    /// driver-fault flag and clears every motor's enable request, so the
+    /// control loop disarms PWM on its next pass instead of polling the pin.
+    #[cfg(all(has_fault_pin, any(mcu_stm32h503cb, mcu_stm32g431cb)))]
+    #[embassy_executor::task]
+    async fn fault_exti_task(
+        mut input: embassy_stm32::exti::ExtiInput<'static, embassy_stm32::mode::Async>,
+    ) {
+        use core::sync::atomic::Ordering;
+
+        loop {
+            if crate::bsp::embassy_bsp::FAULT_PIN_ACTIVE_LOW {
+                input.wait_for_falling_edge().await;
+            } else {
+                input.wait_for_rising_edge().await;
+            }
+            crate::runners::board::FAULT_LATCHED.store(true, Ordering::Release);
+            SHARED_CONTROL_TABLE.lock(|ct| {
+                let mut t = ct.borrow_mut();
+                let cur = t.hardware_error_status();
+                t.set_hardware_error_status(cur | error_flags::DRIVER_FAULT);
+            });
+            SHARED_DC.lock(|dc| {
+                let mut d = dc.borrow_mut();
+                for m in d.motors.iter_mut() {
+                    m.enabled = false;
+                }
+            });
+        }
+    }
+
     pub async fn run_dc_only(_spawner: Spawner) {
         unsafe { cortex_m::interrupt::enable() };
         // RTT terminal init is compiled out unless barefoc.cfg declares
@@ -2152,6 +2183,24 @@ mod dc_only {
         let gd = crate::bsp::embassy_bsp::take_dc_motor_driver_peripherals!(p);
         let vbus_adc = crate::bsp::embassy_bsp::take_vbus_adc_peripherals!(p);
         let sbus = crate::bsp::embassy_bsp::take_sensor_bus_peripherals!(p);
+
+        #[cfg(all(has_fault_pin, any(mcu_stm32h503cb, mcu_stm32g431cb)))]
+        {
+            let fp = crate::bsp::embassy_bsp::take_fault_pin_peripherals!(p);
+            let pull = if crate::bsp::embassy_bsp::FAULT_PIN_ACTIVE_LOW {
+                embassy_stm32::gpio::Pull::Up
+            } else {
+                embassy_stm32::gpio::Pull::Down
+            };
+            let input = embassy_stm32::exti::ExtiInput::new(
+                fp.pin,
+                fp.exti,
+                pull,
+                crate::bsp::embassy_bsp::FaultIrqs,
+            );
+            _spawner
+                .spawn(fault_exti_task(input).expect("Failed to create fault EXTI task token"));
+        }
 
         let (motors_ref, i2c1_bus, has_sensor, vsens_pin) =
             init_board_and_motors(gd, vbus_adc, sbus, &initial_motors, boot_start);

@@ -43,6 +43,8 @@ fn emit_check_cfg() {
         "sensor_mt6701",
         "kinematics_2dof",
         "comm_rtt",
+        "has_fault_pin",
+        "has_sensor_dma",
     ];
     for cfg in cfgs {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
@@ -134,6 +136,22 @@ fn main() {
         .any(|p| p.protocol.eq_ignore_ascii_case("rtt"));
     if cfg_declares_rtt || env::var_os("CARGO_FEATURE_RTT").is_some() {
         println!("cargo:rustc-cfg=comm_rtt");
+    }
+
+    // Emit fault-pin / sensor-DMA capability cfgs from the parsed board.
+    if board
+        .motor_driver
+        .values()
+        .any(|gd| gd.fault_pin.is_some())
+    {
+        println!("cargo:rustc-cfg=has_fault_pin");
+    }
+    if board
+        .communication
+        .values()
+        .any(|p| !p.dma_channels().is_empty())
+    {
+        println!("cargo:rustc-cfg=has_sensor_dma");
     }
 
     // Emit primary communication bus capability cfg

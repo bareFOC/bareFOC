@@ -17,18 +17,20 @@
 
 pub use barefoc_drivers::universal_sensor::*;
 
+#[cfg(has_sensor_dma)]
 use barefoc_core::common::time::Clock;
+#[cfg(has_sensor_dma)]
 use barefoc_core::traits::sensor::{SensorAsync, SensorBusControl, SensorError};
+#[cfg(has_sensor_dma)]
 use embassy_time::{with_timeout, Duration};
 
-/// Default bound for one async sensor sample. A 6-byte burst at 400 kHz is
-/// ~0.2 ms, so 500 µs leaves margin while still bounding a wedged bus.
-pub const SENSOR_READ_TIMEOUT_US: u64 = 500;
-
-/// Consecutive failures before the bus is actively recovered.
-pub const SENSOR_RECOVER_THRESHOLD: u8 = 3;
+#[cfg(has_sensor_dma)]
+pub use barefoc_core::common::sensor_recovery::{
+    SensorErrorTracker, SENSOR_READ_TIMEOUT_US, SENSOR_RECOVER_THRESHOLD,
+};
 
 /// Result of one timeout-guarded async sensor acquisition.
+#[cfg(has_sensor_dma)]
 #[derive(Clone, Copy, Debug)]
 pub struct AsyncSample {
     /// Last valid angle (held on error; never a discontinuous value).
@@ -40,10 +42,11 @@ pub struct AsyncSample {
 /// Acquire one sample from an async sensor, bounded by `timeout_us`.
 ///
 /// On timeout or bus error the last valid angle is held, the consecutive
-/// error counter is incremented, and once it reaches
+/// error counter is incremented via [`SensorErrorTracker`], and once it reaches
 /// [`SENSOR_RECOVER_THRESHOLD`] the caller's `bus` is recovered via
 /// [`SensorBusControl::recover_bus`]. This never blocks the executor: the
 /// await is aborted by `embassy_time::with_timeout`.
+#[cfg(has_sensor_dma)]
 pub async fn read_sensor_async<S, B, C>(
     sensor: &mut S,
     bus: &mut B,
@@ -56,27 +59,24 @@ where
     B: SensorBusControl,
     C: Clock,
 {
-    let error =
+    let mut tracker = SensorErrorTracker::new(SENSOR_RECOVER_THRESHOLD);
+    for _ in 0..*consecutive_errors {
+        let _ = tracker.record_err();
+    }
+    let (error, should_recover) =
         match with_timeout(Duration::from_micros(timeout_us), sensor.update_async(clock)).await {
             Ok(Ok(())) => {
-                *consecutive_errors = 0;
-                None
+                tracker.record_ok();
+                (None, false)
             }
-            Ok(Err(err)) => {
-                *consecutive_errors = consecutive_errors.saturating_add(1);
-                Some(err)
-            }
-            Err(_) => {
-                *consecutive_errors = consecutive_errors.saturating_add(1);
-                Some(SensorError::Timeout)
-            }
+            Ok(Err(err)) => (Some(err), tracker.record_err()),
+            Err(_) => (Some(SensorError::Timeout), tracker.record_err()),
         };
 
-    if error.is_some() && *consecutive_errors >= SENSOR_RECOVER_THRESHOLD {
-        if bus.recover_bus().is_ok() {
-            *consecutive_errors = 0;
-        }
+    if should_recover && bus.recover_bus().is_ok() {
+        tracker.reset();
     }
+    *consecutive_errors = tracker.consecutive_errors();
 
     AsyncSample {
         angle: sensor.cached_angle(),

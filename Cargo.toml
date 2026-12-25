@@ -108,6 +108,7 @@ kinematics-2dof = ["barefoc-core/kinematics-2dof"]
 multi-motor = []
 self-test = []
 uart = []
+uart-multibus = ["barefoc-stm32/uart-multibus"]
 defmt = []
 time = []
 

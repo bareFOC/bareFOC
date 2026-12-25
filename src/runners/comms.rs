@@ -7,8 +7,8 @@ use barefoc_core::control_table::{
 };
 use barefoc_drivers::comms::RegisterBridge;
 use barefoc_multibus::profile::{
-    multi_motor_profile_into, refresh_telemetry_multi, register_save_config_hook,
-    register_sensor_map_hook, reg_offset, sync_rw_from_bridge_multi, MultiMotorState,
+    multi_motor_profile_into, register_save_config_hook,
+    register_sensor_map_hook, sync_rw_from_bridge_multi, MultiMotorState,
 };
 use barefoc_multibus::table::HookResult;
 use barefoc_multibus::transport::RegServer;
@@ -17,6 +17,12 @@ use barefoc_multibus::{register_coupling_mask_hook, REG_COUPLING_MASK_OFFSET};
 use barefoc_stm32::bus_target_i3c::{ServiceOutcome, Stm32I3cTarget};
 #[cfg(bus_i2c)]
 use barefoc_stm32::bus_target_i2c::{ServiceOutcome, Stm32I2cTarget};
+#[cfg(bus_uart_multibus)]
+use barefoc_stm32::bus_target_uart_multibus::{
+    MultibusServiceOutcome, Stm32UartMultibusTarget, UartMultibusPins,
+};
+#[cfg(bus_uart_multibus)]
+use barefoc_core::traits::uid::HardwareUid;
 use embassy_executor::InterruptExecutor;
 use embassy_stm32::interrupt;
 #[cfg(bus_i3c)]
@@ -51,7 +57,7 @@ fn bootloader_write_hook(frame: &[u8]) {
     if frame.len() == 1 && frame[0] == 0xF0 {
         let active_node_id = {
             let id = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().node_id());
-            if (0x08..=0x77).contains(&id) {
+            if barefoc_core::is_valid_node_id(id) {
                 id
             } else {
                 ACTIVE_NODE_ID.load(Ordering::Relaxed)
@@ -65,7 +71,13 @@ fn bootloader_write_hook(frame: &[u8]) {
             // disarms + resets. No pre-written mailbox here — the helper
             // is the single writer, with the protocol bus encoding.
             let mut helper = crate::hal::bareboot_helper();
+            #[cfg(bus_uart_multibus)]
+            helper.set_active_bus(bareboot_helper::BUS_TYPE_UART_MULTIBUS, active_node_id);
+            #[cfg(not(bus_uart_multibus))]
             helper.set_active_bus(bareboot_helper::BUS_TYPE_I2C, active_node_id);
+            #[cfg(mcu_stm32g431cb)]
+            helper.enter(&mut barefoc_stm32::stm32g4::Stm32G4Bootloader::new());
+            #[cfg(not(mcu_stm32g431cb))]
             helper.enter(&mut barefoc_stm32::stm32h5::Stm32H5Bootloader::new());
         }
     } else if (frame.len() >= 2
@@ -253,6 +265,139 @@ static mut I2C_TARGET_STORE: core::mem::MaybeUninit<I2cTargetType> = core::mem::
 type TargetMap =
     barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 200>;
 
+// ---------------------------------------------------------------------------
+// UART Multibus / RS-485 target (`bus_uart_multibus`)
+// ---------------------------------------------------------------------------
+
+#[cfg(bus_uart_multibus)]
+pub type UartMultibusTargetType =
+    Stm32UartMultibusTarget<MultiMotorState<N_MOTORS, SharedServoState>, 896, 200>;
+
+#[cfg(bus_uart_multibus)]
+static mut UART_MULTIBUS_TARGET_STORE: core::mem::MaybeUninit<UartMultibusTargetType> =
+    core::mem::MaybeUninit::uninit();
+
+#[cfg(bus_uart_multibus)]
+fn parse_bsp_pin(meta: &crate::bsp::PinMeta) -> (char, u8) {
+    let name = meta.name.trim();
+    let mut chars = name.chars();
+    let mut port = chars.next().unwrap_or('A').to_ascii_uppercase();
+    if port == 'P' {
+        port = chars.next().unwrap_or('A').to_ascii_uppercase();
+    }
+    let rest: String = chars.collect();
+    let pin = rest.trim_start_matches('_').parse::<u8>().unwrap_or(0);
+    (port, pin)
+}
+
+/// Map the generated `PIN_COMM_*` BSP constants onto the HAL's pin config.
+#[cfg(bus_uart_multibus)]
+fn uart_multibus_pins() -> UartMultibusPins {
+    let mut pins = UartMultibusPins::default();
+    if let Some(meta) = crate::bsp::PIN_COMM_TX_SCL.as_ref() {
+        let (port, pin) = parse_bsp_pin(meta);
+        pins.tx_port = port;
+        pins.tx_pin = pin;
+    }
+    if let Some(meta) = crate::bsp::PIN_COMM_RX_SDA.as_ref() {
+        let (port, pin) = parse_bsp_pin(meta);
+        pins.rx_port = port;
+        pins.rx_pin = pin;
+    }
+    pins.de = crate::bsp::PIN_COMM_DE.as_ref().map(|meta| {
+        let (port, pin) = parse_bsp_pin(meta);
+        (port, pin, meta.inverted)
+    });
+    pins
+}
+
+/// Build the multibus register server and initialize the polling UART
+/// Multibus target (115200 boot tier; session baud adopted from the mailbox by
+/// the caller through `dynamic_node_id`).
+#[cfg(bus_uart_multibus)]
+#[inline(never)]
+pub fn init_uart_multibus_target(
+    node_id: u8,
+    initial_motors: [barefoc_core::kinematics::SharedServoState; N_MOTORS],
+) {
+    let mut map_store = core::mem::MaybeUninit::<TargetMap>::uninit();
+    let map_ptr = map_store.as_mut_ptr();
+    build_multibus_map_into(unsafe { &mut *map_ptr }, &initial_motors);
+    let server = RegServer::new(unsafe { core::ptr::read(map_ptr) });
+
+    let uid = barefoc_stm32::Stm32Uid::read().uid_bytes();
+    let node_uid = barefoc_core::math::fasthash::fasthash64(
+        &uid[..12],
+        barefoc_core::math::fasthash::KATAPULT_SEED,
+    );
+    let mut target = Stm32UartMultibusTarget::new_with_mailbox_pins(
+        server,
+        node_id,
+        crate::bsp::COMM_BITRATE,
+        barefoc_stm32::bootloader::read_soft_reset_mailbox().as_ref(),
+        node_uid,
+        uart_multibus_pins(),
+    );
+    target.enable_bootloader(barefoc_stm32::bootloader::default_target());
+    target.set_write_frame_hook(Some(bootloader_write_hook));
+
+    // SAFETY: written once during cold boot before the task starts.
+    unsafe {
+        (*core::ptr::addr_of_mut!(UART_MULTIBUS_TARGET_STORE)).write(target);
+    }
+}
+
+#[cfg(bus_uart_multibus)]
+fn with_uart_multibus_target<R>(f: impl FnOnce(&mut UartMultibusTargetType) -> R) -> R {
+    // SAFETY: initialized before the task starts; the task is the only owner.
+    let target = unsafe { &mut *(&raw mut UART_MULTIBUS_TARGET_STORE).cast::<UartMultibusTargetType>() };
+    f(target)
+}
+
+#[cfg(bus_uart_multibus)]
+fn sync_telemetry_uart_multibus() {
+    let (selected, motors) = SHARED_DC.lock(|s| {
+        let s = s.borrow();
+        (s.selected_motor, s.motors)
+    });
+    let rw_dirty = RW_SYNC_NEEDED.swap(false, Ordering::AcqRel);
+    with_uart_multibus_target(|target| {
+        let map = target.server_mut().map_mut();
+        let _ = map.handler().set_selected(selected);
+        for i in 0..N_MOTORS {
+            map.handler().motors[i] = motors[i];
+        }
+        if rw_dirty || map.handler().rw_dirty {
+            sync_rw_from_bridge_multi(map);
+        }
+    });
+}
+
+/// Poll the RS-485 target continuously (no interrupts), ticking the parser
+/// and baud watchdog once per millisecond.
+#[cfg(bus_uart_multibus)]
+#[embassy_executor::task]
+pub async fn uart_multibus_task() {
+    let mut tick: u32 = 0;
+    loop {
+        let outcome = with_uart_multibus_target(|target| target.service_once());
+        match outcome {
+            MultibusServiceOutcome::Idle | MultibusServiceOutcome::Ignored { .. } => {}
+            MultibusServiceOutcome::ControlHandled
+            | MultibusServiceOutcome::RegisterWrite { .. }
+            | MultibusServiceOutcome::RegisterRead { .. } => record_host_bus_activity(),
+        }
+        tick = tick.wrapping_add(1);
+        if tick % 10 == 0 {
+            with_uart_multibus_target(|target| target.tick_1ms());
+        }
+        if tick % 100 == 0 {
+            sync_telemetry_uart_multibus();
+        }
+        Timer::after_micros(100).await;
+    }
+}
+
 
 #[cfg(bus_i3c)]
 fn with_i3c2_target<R>(f: impl FnOnce(&mut TargetType) -> R) -> R {
@@ -279,6 +424,7 @@ fn apply_shared_dc_latch(sel: u8, motors: [SharedServoState; N_MOTORS]) {
     });
 }
 
+#[cfg(bus_i3c)]
 fn latch_write_phase_to_shared_dc(map: &mut TargetMap) {
     let handler = map.handler();
     let sel = handler.selected();
@@ -507,6 +653,7 @@ pub fn build_multibus_map_into(
 
 /// By-value wrapper kept for the I3C target path (`init_i3c_target`).
 #[inline(never)]
+#[cfg(bus_i3c)]
 pub fn build_multibus_map(
     initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
 ) -> barefoc_multibus::table::RegMap<MultiMotorState<N_MOTORS, SharedServoState>, 896, 200> {
@@ -624,43 +771,14 @@ pub async fn i3c_target_task() {
 #[cfg(bus_i2c)]
 #[inline(always)]
 fn arm_i2c2_irqs() {
-    // Re-arm protocol/error interrupts from TIM7 (P1) under a critical section
-    // so we never race P0 (`I2C2_EV`) on CR1 RMW. `txie` is owned by
-    // `prefill_read` / `pump_isr` and must not be clobbered here.
-    cortex_m::interrupt::free(|_| {
-        embassy_stm32::pac::I2C2.cr1().modify(|w| {
-            w.set_addrie(true);
-            w.set_rxie(true);
-            w.set_stopie(true);
-            w.set_errie(true);
-        });
-    });
+    barefoc_stm32::stm32h5::platform::arm_i2c2_irqs();
 }
 
-/// PAC-only I2C2 recovery (PE/TIMINGR/OAR1 restore + pump IRQ re-arm).
-/// This deliberately does NOT restore NOSTRETCH or pump ring state — the
-/// caller must follow with `Stm32I2cTarget::rearm_pump` (both call sites
-/// do) or the idle re-apply inside `service_once` on the next ISR entry.
+/// PAC-only I2C2 recovery (delegated to `barefoc_stm32::stm32h5::platform`).
 #[cfg(bus_i2c)]
 #[inline(never)]
 fn reset_i2c2(full_rcc_reset: bool) {
-    let i2c = embassy_stm32::pac::I2C2;
-    let oar1 = i2c.oar1().read();
-    let timingr = i2c.timingr().read();
-    i2c.cr1().modify(|w| w.set_pe(false));
-    if full_rcc_reset {
-        embassy_stm32::pac::RCC
-            .apb1lrstr()
-            .modify(|w| w.set_i2c2rst(true));
-        embassy_stm32::pac::RCC
-            .apb1lrstr()
-            .modify(|w| w.set_i2c2rst(false));
-        i2c.timingr().write_value(timingr);
-        i2c.oar1().write_value(oar1);
-    }
-    i2c.icr().write(|w| w.0 = 0xFFFF_FFFF);
-    i2c.cr1().modify(|w| w.set_pe(true));
-    arm_i2c2_irqs();
+    barefoc_stm32::stm32h5::platform::reset_i2c2(full_rcc_reset);
 }
 
 #[cfg(bus_i2c)]
@@ -858,9 +976,8 @@ pub async fn i2c_target_task() {
         if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
             crate::hal::watchdog_feed();
         }
-        let gpio_b = embassy_stm32::pac::GPIOB.idr().read().0;
+        let (gpio_b, isr) = barefoc_stm32::stm32h5::platform::read_i2c2_bus_diag();
         let line_low = (gpio_b & ((1 << 3) | (1 << 4))) != ((1 << 3) | (1 << 4));
-        let isr = embassy_stm32::pac::I2C2.isr().read().0;
         let bus_progress = (isr & 0x2E) != 0;
         let bus_busy = (isr & (1 << 15)) != 0;
         if (line_low || bus_busy) && !bus_progress {

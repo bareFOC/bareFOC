@@ -50,33 +50,6 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
     barefoc_stm32::bootloader::barefoc_failsafe_recovery();
 }
 
-/// Independent watchdog base address on STM32H5.
-#[cfg(mcu_stm32h503cb)]
-const IWDG_BASE: usize = 0x4000_3000;
-
-/// Initialize the independent watchdog (~8 s timeout at 32 kHz LSI).
-#[cfg(mcu_stm32h503cb)]
-pub fn iwdg_init() {
-    unsafe {
-        let kr = IWDG_BASE as *mut u32;
-        let pr = (IWDG_BASE + 0x04) as *mut u32;
-        let rlr = (IWDG_BASE + 0x08) as *mut u32;
-        core::ptr::write_volatile(kr, 0x5555); // unlock
-        core::ptr::write_volatile(pr, 0x04); // /64
-        core::ptr::write_volatile(rlr, 0x0FFF); // ~8 s at 32 kHz LSI
-        core::ptr::write_volatile(kr, 0xAAAA); // initial reload
-        core::ptr::write_volatile(kr, 0xCCCC); // start
-    }
-}
-
-/// Feed the independent watchdog.
-#[cfg(mcu_stm32h503cb)]
-pub fn iwdg_feed() {
-    unsafe {
-        core::ptr::write_volatile(IWDG_BASE as *mut u32, 0xAAAA);
-    }
-}
-
 /// Platform watchdog handle accessed through the hardware-agnostic [`Watchdog`]
 /// trait instead of direct `barefoc_stm32::feed_iwdg` calls.
 #[cfg(mcu_stm32h503cb)]
@@ -139,29 +112,10 @@ pub fn probe_g4_cordic(
     cordic.sincos(0.0)
 }
 
-/// Configure STM32G431 clocks (HSI 16 MHz / 4 * 85 / 2 = 170 MHz SYSCLK).
+/// Configure STM32G431 clocks (delegated to `barefoc_stm32::stm32g4`).
 #[cfg(mcu_stm32g431cb)]
 pub fn configure_g4_clocks() -> embassy_stm32::Config {
-    use embassy_stm32::rcc::{
-        AHBPrescaler, APBPrescaler, Pll, PllMul, PllPDiv, PllPreDiv, PllQDiv, PllRDiv, PllSource,
-        Sysclk,
-    };
-
-    let mut cfg = embassy_stm32::Config::default();
-    cfg.rcc.hsi = true;
-    cfg.rcc.pll = Some(Pll {
-        source: PllSource::Hsi,
-        prediv: PllPreDiv::Div4,
-        mul: PllMul::Mul85,
-        divp: Some(PllPDiv::Div2),
-        divq: Some(PllQDiv::Div2),
-        divr: Some(PllRDiv::Div2),
-    });
-    cfg.rcc.sys = Sysclk::Pll1R;
-    cfg.rcc.ahb_pre = AHBPrescaler::Div1;
-    cfg.rcc.apb1_pre = APBPrescaler::Div1;
-    cfg.rcc.apb2_pre = APBPrescaler::Div1;
-    cfg
+    barefoc_stm32::stm32g4::configure_g4_clocks()
 }
 
 /// Configure nRF52840 clocks: external 32 MHz HFXO as HFCLK source

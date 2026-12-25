@@ -117,7 +117,6 @@ mod dc_only {
     use barefoc_core::common::filter::LowPassFilter;
     use barefoc_core::common::time::Clock;
     #[cfg(kinematics_2dof)]
-    use barefoc_core::control_table::COUPLING_PAIRS;
     use barefoc_core::control_table::{
         error_flags, ControlTable, ThermalReadings, CMD_REBOOT_BOOTLOADER, CMD_SAVE_CONFIG,
         REG_CURRENT_LIMIT, REG_GOAL_POSITION, REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT,
@@ -204,38 +203,12 @@ mod dc_only {
         coupling_mask: u8,
         preferred_motor: Option<usize>,
     ) -> Option<(usize, usize)> {
-        if let Some(m) = preferred_motor {
-            for &(bit, a, b) in &COUPLING_PAIRS {
-                let ia = a as usize;
-                let ib = b as usize;
-                if (coupling_mask & bit) != 0
-                    && ia < N_MOTORS
-                    && ib < N_MOTORS
-                    && (ia == m || ib == m)
-                {
-                    return Some((ia, ib));
-                }
-            }
-        }
-        for &(bit, a, b) in &COUPLING_PAIRS {
-            let ia = a as usize;
-            let ib = b as usize;
-            if (coupling_mask & bit) != 0 && ia < N_MOTORS && ib < N_MOTORS {
-                return Some((ia, ib));
-            }
-        }
-        None
+        barefoc_core::resolve_2dof_pair(coupling_mask, N_MOTORS, preferred_motor)
     }
 
     #[cfg(kinematics_2dof)]
     fn split_pair_mut<T>(slice: &mut [T], ia: usize, ib: usize) -> (&mut T, &mut T) {
-        if ia < ib {
-            let (left, right) = slice.split_at_mut(ib);
-            (&mut left[ia], &mut right[0])
-        } else {
-            let (left, right) = slice.split_at_mut(ia);
-            (&mut right[0], &mut left[ib])
-        }
+        barefoc_core::split_pair_mut(slice, ia, ib)
     }
 
     /// Restore a calibration-probe motor via the core helper and publish the
@@ -292,21 +265,9 @@ mod dc_only {
         let mut uid = [0u8; 12];
         uid.copy_from_slice(&stm32_uid.uid_bytes()[..12]);
 
-        let sector15_first_word: u32;
-        let icache_was_en = embassy_stm32::pac::ICACHE.cr().read().en();
-        if icache_was_en {
-            embassy_stm32::pac::ICACHE.cr().modify(|w| w.set_en(false));
-            while embassy_stm32::pac::ICACHE.sr().read().busyf() {}
-        }
-        unsafe {
-            let sector15_ptr = (0x0800_0000u32
-                + barefoc_stm32::stm32h5::flash_storage::SECTOR_15_OFFSET)
-                as *const u32;
-            sector15_first_word = core::ptr::read_volatile(sector15_ptr);
-        }
-        if icache_was_en {
-            embassy_stm32::pac::ICACHE.cr().modify(|w| w.set_en(true));
-        }
+        let sector15_first_word = barefoc_stm32::stm32h5::platform::read_flash_u32_uncached(
+            barefoc_stm32::stm32h5::flash_storage::SECTOR_15_OFFSET,
+        );
         boot_table.set_hardware_uid(&uid);
 
         let blank_nvm = sector15_first_word == 0xFFFF_FFFF;
@@ -329,11 +290,11 @@ mod dc_only {
         // cold boots and brownouts answer at the same NVM static address without
         // waiting for dynamic address assignment.
         let mut persist_node_id = false;
-        let active_node_id = if mailbox_valid && (0x08..=0x77).contains(&dynamic_node_id) {
+        let active_node_id = if mailbox_valid && barefoc_core::is_valid_node_id(dynamic_node_id) {
             persist_node_id = boot_table.node_id() != dynamic_node_id;
             boot_table.set_node_id(dynamic_node_id);
             dynamic_node_id
-        } else if (0x08..=0x77).contains(&boot_table.node_id()) {
+        } else if barefoc_core::is_valid_node_id(boot_table.node_id()) {
             boot_table.node_id()
         } else {
             let uid_id = derive_uid_node_id(&stm32_uid);
@@ -522,6 +483,14 @@ mod dc_only {
         // motor loop (frozen telemetry). 10 ms >> a 6-byte burst at
         // 400 kHz (~0.2 ms) while bounding wedge stalls.
         i2c_cfg.timeout = Duration::from_millis(10);
+        // Release any sensor holding SDA low after a soft reset before I2C init.
+        #[cfg(feature = "stm32h5")]
+        Stm32I2cBusControl::clear_stuck_sda(
+            crate::bsp::embassy_bsp::SENSOR_BUS_SCL_PORT,
+            crate::bsp::embassy_bsp::SENSOR_BUS_SCL_PIN,
+            crate::bsp::embassy_bsp::SENSOR_BUS_SDA_PORT,
+            crate::bsp::embassy_bsp::SENSOR_BUS_SDA_PIN,
+        );
         #[cfg(not(has_sensor_dma))]
         let i2c1 = I2c::new_blocking(sbus.bus, sbus.scl, sbus.sda, i2c_cfg);
         #[cfg(has_sensor_dma)]
@@ -817,7 +786,7 @@ mod dc_only {
         };
 
         let mut rtt_buf = [0u8; 64];
-        let mut rtt_line: heapless::Vec<u8, 64> = heapless::Vec::new();
+        let mut rtt_line: barefoc_core::LineBuffer<64> = barefoc_core::LineBuffer::new();
         let mut last_sensor_bus_freq_hz: u32 = i2c1_bus.bus_frequency_hz();
         let mut last_sensor_cfg: SensorConfig = SHARED_DC.lock(|s| {
             let m0 = s.borrow().motors[0];
@@ -1063,11 +1032,12 @@ mod dc_only {
                                 calib2d.config.stall_confirm_samples = 150;
                                 calib2d.config.max_radius = 2.0;
                                 if cfg!(has_dc) {
-                                    // TMAG5273 3D Hall noise/EMI under PWM (~0.3-0.5 deg over 32 ms)
-                                    // exceeds the default 0.0625 rad/s tap_v_low; raise threshold and
-                                    // use a 30 ms confirm window so angle-only tap detection fires cleanly.
-                                    calib2d.config.stall_vel_threshold = 0.85;
-                                    calib2d.config.stall_confirm_samples = 20;
+                                    // TMAG5273 3D Hall noise/EMI under PWM (~0.3-0.5 deg over 32 ms
+                                    // ≈ 0.16-0.27 rad/s). Use 0.35 rad/s and a 120 ms confirm window
+                                    // so slow-moving heavy joints never false-stall while real wall
+                                    // hits still fire cleanly.
+                                    calib2d.config.stall_vel_threshold = 0.35;
+                                    calib2d.config.stall_confirm_samples = 120;
                                 }
                                 unwrap_2dof.reset();
                                 let init_m = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
@@ -1460,13 +1430,16 @@ mod dc_only {
                             mag_xyz[i] = xyz;
                             #[cfg(kinematics_2dof)]
                             let is_2dof_sensor = resolve_2dof_pair(coupling_mask, None)
-                                .map(|(ia, ib)| i == ia || i == ib)
+                                .map(|(ia, ib)| {
+                                    sensor_map[i] == sensor_map[ia]
+                                        || sensor_map[i] == sensor_map[ib]
+                                })
                                 .unwrap_or(false);
                             #[cfg(not(kinematics_2dof))]
                             let is_2dof_sensor = i == 0;
                             let same_xyz = (xyz[0] - xyz[1]).abs() < 1e-3
                                 && (xyz[1] - xyz[2]).abs() < 1e-3;
-                            if coupling_mask != 0 && is_2dof_sensor && xyz[3] < 75.0 && !same_xyz {
+                            if coupling_mask != 0 && is_2dof_sensor && xyz[3] < 160.0 && !same_xyz {
                                 let mag = tmag_rs::MagneticField3D::new(xyz[0], xyz[1], xyz[2]);
                                 if let Some(angles) = mag.plane_angles_guarded(
                                     tmag_rs::MagneticField3D::DEFAULT_MIN_MAGNITUDE_MT,
@@ -1879,7 +1852,7 @@ mod dc_only {
                     phase_current_c,
                 );
 
-                #[cfg(not(has_sensor_dma))]
+        #[cfg(not(has_sensor_dma))]
                 if !motors.iter().any(|m| m.enabled != 0)
                     && (crate::runners::board::SCAN_SENSORS_REQUESTED
                         .swap(false, Ordering::Relaxed)
@@ -1888,12 +1861,10 @@ mod dc_only {
                     let shared_i2c: &'static RefCell<I2c<'static, Blocking, Master>> =
                         unsafe { &*(*core::ptr::addr_of!(SENSOR_I2C_BUS)).as_ptr() };
                     let mut shared_dev = crate::hal::SharedI2cDevice::new(shared_i2c);
-                    let addrs: [u8; 112] = core::array::from_fn(|i| 0x08 + i as u8);
                     let mut found =
                         [DiscoveredSensor::empty(); barefoc_core::MAX_DISCOVERED_SENSORS];
-                    let count = barefoc_core::scan_i2c_standard(
+                    let count = barefoc_core::scan_i2c_all(
                         &mut shared_dev,
-                        &addrs,
                         |freq| {
                             let _ = i2c1_bus.set_bus_frequency_hz(freq);
                         },
@@ -1929,7 +1900,7 @@ mod dc_only {
                     rprintln!("Scan: {}", count);
                 }
 
-                #[cfg(not(has_sensor_dma))]
+        #[cfg(not(has_sensor_dma))]
                 if crate::runners::board::SENSOR_PROXY_REQUESTED.swap(false, Ordering::AcqRel) {
                     let any_armed = motors.iter().any(|m| m.enabled != 0);
                     let req = SHARED_DC.lock(|dc| dc.borrow().sensor_proxy);
@@ -2044,32 +2015,16 @@ mod dc_only {
             if loop_count % 10 == 0 {
                 let count = down.read(&mut rtt_buf);
                 for &b in &rtt_buf[..count] {
-                    if b == b'\r' || b == b'\n' {
-                        if !rtt_line.is_empty() {
-                            if let Ok(cmd_str) = core::str::from_utf8(&rtt_line) {
-                                handle_unified_command(cmd_str.trim(), commander, assembly);
-                            }
-                            rtt_line.clear();
-                        }
-                    } else if rtt_line.push(b).is_err() {
-                        rtt_line.clear();
-                    }
+                    rtt_line.feed_byte(b, |cmd_str| {
+                        handle_unified_command(cmd_str, commander, assembly);
+                    });
                 }
 
                 if let Some(ref mut _u) = uart {
-                    let regs = embassy_stm32::pac::USART1;
-                    while regs.isr().read().rxne() {
-                        let b = (regs.rdr().read().dr() & 0xFF) as u8;
-                        if b == b'\r' || b == b'\n' {
-                            if !rtt_line.is_empty() {
-                                if let Ok(cmd_str) = core::str::from_utf8(&rtt_line) {
-                                    handle_unified_command(cmd_str.trim(), commander, assembly);
-                                }
-                                rtt_line.clear();
-                            }
-                        } else if rtt_line.push(b).is_err() {
-                            rtt_line.clear();
-                        }
+                    while let Some(b) = barefoc_stm32::stm32h5::platform::usart1_try_read_byte() {
+                        rtt_line.feed_byte(b, |cmd_str| {
+                            handle_unified_command(cmd_str, commander, assembly);
+                        });
                     }
                 }
             }
@@ -2188,19 +2143,7 @@ mod dc_only {
         crate::bsp::embassy_bsp::apply_initial_pins!(p);
         let boot_start = Instant::now();
 
-        embassy_stm32::pac::DBGMCU.cr().modify(|w| {
-            w.set_stop(true);
-            w.set_standby(true);
-        });
-        unsafe {
-            let dbgmcu_cr = 0x4402_4004 as *mut u32;
-            core::ptr::write_volatile(dbgmcu_cr, core::ptr::read_volatile(dbgmcu_cr) | 0x07);
-            let dbgmcu_apb1lfzr = 0x4402_4008 as *mut u32;
-            core::ptr::write_volatile(
-                dbgmcu_apb1lfzr,
-                core::ptr::read_volatile(dbgmcu_apb1lfzr) | (1 << 11) | (1 << 12),
-            );
-        }
+        barefoc_stm32::stm32h5::platform::enable_dbgmcu_debug_freeze();
 
         let uart: Option<Uart<'static, Blocking>> = None;
 
@@ -2217,7 +2160,7 @@ mod dc_only {
         {
             use embassy_stm32::interrupt::{self, InterruptExt, Priority};
             let _comm = crate::bsp::embassy_bsp::take_comm_peripherals!(p);
-            let target_node_id = if mailbox_valid && (0x08..=0x77).contains(&active_node_id) {
+            let target_node_id = if mailbox_valid && barefoc_core::is_valid_node_id(active_node_id) {
                 active_node_id
             } else {
                 // Cold/brownout boot without a mailbox dynamic address: start with DAVAL=0
@@ -2283,6 +2226,18 @@ mod dc_only {
             let target_executor = comms::I2C_TARGET_EXECUTOR.start(interrupt::TIM6);
             target_executor
                 .spawn(comms::i2c_target_task().expect("Failed to create i2c target task token"));
+        }
+        #[cfg(bus_uart_multibus)]
+        {
+            crate::hal::bootloader_set_active_bus(
+                bareboot_helper::BUS_TYPE_UART_MULTIBUS,
+                active_node_id,
+            );
+            crate::runners::comms::init_uart_multibus_target(active_node_id, initial_motors);
+            _spawner.spawn(
+                crate::runners::comms::uart_multibus_task()
+                    .expect("Failed to create uart-multibus target task token"),
+            );
         }
         #[cfg(not(any(bus_i3c, bus_i2c)))]
         let _ = active_node_id;

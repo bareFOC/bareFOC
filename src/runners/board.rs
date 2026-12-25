@@ -3,10 +3,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use barefoc_core::control_table::ControlTable;
 pub use barefoc_core::current_sense::dc::DcCurrentSense;
-use barefoc_core::kinematics::{
-    CoupledDifferential, DynamicTransmission, EccentricCam, FourBarBranch, FourBarLinkage,
-    KinematicsConfig, LinearGear, LutTransmission,
-};
+use barefoc_core::kinematics::{DynamicTransmission, KinematicsConfig};
 use barefoc_core::motor::dc::DCMotor;
 use barefoc_core::traits::adc::AdcPin;
 use barefoc_drivers::comms::registers::{RegisterError, RegisterId, RegisterValue};
@@ -21,7 +18,6 @@ use embassy_sync::blocking_mutex::Mutex;
 
 #[cfg(not(all(bus_i2c, feature = "stm32h5")))]
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_time::{Duration, Instant};
 
 #[cfg(has_dc)]
 use crate::bsp::embassy_bsp::DcChannelDriver;
@@ -42,6 +38,7 @@ pub static HOST_BUS_LAST_MS: AtomicU32 = AtomicU32::new(0);
 pub static BOOT_GUARD_CLEARED: AtomicBool = AtomicBool::new(false);
 pub static RW_SYNC_NEEDED: AtomicBool = AtomicBool::new(false);
 /// Set by an EXTI fault task when a gate-driver fault edge is observed.
+#[cfg(all(has_fault_pin, any(mcu_stm32h503cb, mcu_stm32g431cb)))]
 pub static FAULT_LATCHED: AtomicBool = AtomicBool::new(false);
 
 /// Lock-free hot-path setpoint/telemetry sample shared with interrupt readers.
@@ -102,23 +99,7 @@ fn driver_slot_default_motor_type(
     topology: &str,
     capable_motor_mask: u16,
 ) -> barefoc_core::control_table::MotorType {
-    use barefoc_core::control_table::MotorType;
-    let preferred = if topology.eq_ignore_ascii_case("stepper") {
-        MotorType::Stepper
-    } else if topology.eq_ignore_ascii_case("h_bridge") {
-        MotorType::Dc
-    } else {
-        MotorType::Bldc
-    };
-    if capable_motor_mask & preferred.bit() != 0 {
-        return preferred;
-    }
-    for ty in [MotorType::Bldc, MotorType::Dc, MotorType::Stepper] {
-        if capable_motor_mask & ty.bit() != 0 {
-            return ty;
-        }
-    }
-    MotorType::None
+    barefoc_core::control_table::MotorType::default_for_topology(topology, capable_motor_mask)
 }
 
 /// Seed driver-slot capability metadata (capable-motor mask, lock state,
@@ -138,16 +119,6 @@ pub fn seed_driver_slots(table: &mut ControlTable) {
             meta.half_bridge_count,
         );
     }
-}
-
-/// Parses a decimal or `0x`-prefixed coupling mask argument from ASCII commands.
-pub(crate) fn parse_coupling_mask_arg(raw: &str) -> Option<u8> {
-    let trimmed = raw.trim();
-    let value = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    u8::from_str_radix(value, if trimmed.len() != value.len() { 16 } else { 10 }).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -229,8 +200,7 @@ pub fn read_internal_temperature() -> f32 {
         }
     });
     let avg = (sum / SAMPLES) as f32;
-    let v_sense = (avg * 3.3) / 4095.0;
-    ((v_sense - 0.70) / 0.0025) + 25.0
+    barefoc_stm32::temperature::nominal_stm32_temp_c(avg)
 }
 
 // ---------------------------------------------------------------------------
@@ -275,202 +245,9 @@ impl RegisterBridge for SharedServoState {
         match id {
             RegisterId::NumMotors => Ok(RegisterValue::U8(N_MOTORS as u8)),
             RegisterId::MotorAddress => Ok(RegisterValue::U8(ACTIVE_NODE_ID.load(Ordering::Relaxed))),
-            RegisterId::TransmissionType
-            | RegisterId::GearRatio
-            | RegisterId::BacklashDelta
-            | RegisterId::OmegaThresh
-            | RegisterId::TorsionalStiffness
-            | RegisterId::JointOffsetAlpha
-            | RegisterId::JointOffsetBeta
-            | RegisterId::JointTargetAlpha
-            | RegisterId::JointTargetBeta
-            | RegisterId::JointAngleAlpha
-            | RegisterId::JointAngleBeta
-            | RegisterId::JointVelocityAlpha
-            | RegisterId::JointVelocityBeta
-            | RegisterId::OuterDownsample
-            | RegisterId::OuterPidAlpha_P
-            | RegisterId::OuterPidAlpha_I
-            | RegisterId::OuterPidAlpha_D
-            | RegisterId::OuterPidAlpha_Lim
-            | RegisterId::OuterPidAlpha_Ramp
-            | RegisterId::OuterPidBeta_P
-            | RegisterId::OuterPidBeta_I
-            | RegisterId::OuterPidBeta_D
-            | RegisterId::OuterPidBeta_Lim
-            | RegisterId::OuterPidBeta_Ramp
-            | RegisterId::AdrcAlphaOmegaC
-            | RegisterId::AdrcAlphaOmegaO
-            | RegisterId::AdrcAlphaB0
-            | RegisterId::AdrcAlphaLim
-            | RegisterId::AdrcBetaOmegaC
-            | RegisterId::AdrcBetaOmegaO
-            | RegisterId::AdrcBetaB0
-            | RegisterId::AdrcBetaLim
-            | RegisterId::OuterControllerAlpha
-            | RegisterId::OuterControllerBeta
-            | RegisterId::DiffMatrix_T11
-            | RegisterId::DiffMatrix_T12
-            | RegisterId::DiffMatrix_T21
-            | RegisterId::DiffMatrix_T22
-            | RegisterId::LinkageL1
-            | RegisterId::LinkageL2_L4
-            | RegisterId::LutMotMin
-            | RegisterId::LutMotMax
-            | RegisterId::LutPoints
-            | RegisterId::LutPointIndex
-            | RegisterId::LutPointValue
-            | RegisterId::LutStatus
-            | RegisterId::BoundaryEnabled
-            | RegisterId::HomingMode
-            | RegisterId::BoundaryCenterAlpha
-            | RegisterId::BoundaryCenterBeta
-            | RegisterId::BoundaryMargin
-            | RegisterId::BoundaryRayIndex
-            | RegisterId::BoundaryRayRadius
-            | RegisterId::Calib2DRayProgress
-            | RegisterId::SensorProxyBus
-            | RegisterId::SensorProxyTarget
-            | RegisterId::SensorProxyTxLen
-            | RegisterId::SensorProxyRxLen
-            | RegisterId::SensorProxyData
-            | RegisterId::SensorProxyCmd
-            | RegisterId::SensorProxyStatus
-            | RegisterId::SensorMagX
-            | RegisterId::SensorMagY
-            | RegisterId::SensorMagZ
-            | RegisterId::SensorMagNorm => SHARED_DC.lock(|dc| {
-                let s = dc.borrow();
-                match id {
-                    RegisterId::TransmissionType => Ok(RegisterValue::U8(s.kin.transmission_type)),
-                    RegisterId::GearRatio => Ok(RegisterValue::Float(s.kin.gear_ratio)),
-                    RegisterId::BacklashDelta => Ok(RegisterValue::Float(s.kin.backlash_delta)),
-                    RegisterId::OmegaThresh => Ok(RegisterValue::Float(s.kin.omega_thresh)),
-                    RegisterId::TorsionalStiffness => {
-                        Ok(RegisterValue::Float(s.kin.torsional_stiffness))
-                    }
-                    RegisterId::JointOffsetAlpha => {
-                        Ok(RegisterValue::Float(s.kin.joint_offset_alpha))
-                    }
-                    RegisterId::JointOffsetBeta => {
-                        Ok(RegisterValue::Float(s.kin.joint_offset_beta))
-                    }
-                    RegisterId::JointTargetAlpha => Ok(RegisterValue::Float(
-                        s.joint_targets.first().copied().unwrap_or(0.0) - s.kin.joint_offset_alpha,
-                    )),
-                    RegisterId::JointTargetBeta => Ok(RegisterValue::Float(
-                        s.joint_targets.get(1).copied().unwrap_or(0.0) - s.kin.joint_offset_beta,
-                    )),
-                    RegisterId::JointAngleAlpha => Ok(RegisterValue::Float(
-                        s.joint_angles.first().copied().unwrap_or(0.0) - s.kin.joint_offset_alpha,
-                    )),
-                    RegisterId::JointAngleBeta => Ok(RegisterValue::Float(
-                        s.joint_angles.get(1).copied().unwrap_or(0.0) - s.kin.joint_offset_beta,
-                    )),
-                    RegisterId::JointVelocityAlpha => {
-                        Ok(RegisterValue::Float(s.joint_velocities.first().copied().unwrap_or(0.0)))
-                    }
-                    RegisterId::JointVelocityBeta => {
-                        Ok(RegisterValue::Float(s.joint_velocities.get(1).copied().unwrap_or(0.0)))
-                    }
-                    RegisterId::OuterDownsample => Ok(RegisterValue::U8(s.kin.outer_downsample)),
-                    RegisterId::OuterPidAlpha_P => Ok(RegisterValue::Float(s.kin.outer_pid_alpha[0])),
-                    RegisterId::OuterPidAlpha_I => Ok(RegisterValue::Float(s.kin.outer_pid_alpha[1])),
-                    RegisterId::OuterPidAlpha_D => Ok(RegisterValue::Float(s.kin.outer_pid_alpha[2])),
-                    RegisterId::OuterPidAlpha_Lim => {
-                        Ok(RegisterValue::Float(s.kin.outer_pid_alpha[3]))
-                    }
-                    RegisterId::OuterPidAlpha_Ramp => {
-                        Ok(RegisterValue::Float(s.kin.outer_pid_alpha[4]))
-                    }
-                    RegisterId::OuterPidBeta_P => Ok(RegisterValue::Float(s.kin.outer_pid_beta[0])),
-                    RegisterId::OuterPidBeta_I => Ok(RegisterValue::Float(s.kin.outer_pid_beta[1])),
-                    RegisterId::OuterPidBeta_D => Ok(RegisterValue::Float(s.kin.outer_pid_beta[2])),
-                    RegisterId::OuterPidBeta_Lim => {
-                        Ok(RegisterValue::Float(s.kin.outer_pid_beta[3]))
-                    }
-                    RegisterId::BoundaryEnabled => {
-                        Ok(RegisterValue::U8(if s.kin.boundary_enabled { 1 } else { 0 }))
-                    }
-                    RegisterId::HomingMode => Ok(RegisterValue::U8(s.kin.homing_mode)),
-                    RegisterId::BoundaryCenterAlpha => {
-                        Ok(RegisterValue::Float(s.kin.boundary_center[0]))
-                    }
-                    RegisterId::BoundaryCenterBeta => {
-                        Ok(RegisterValue::Float(s.kin.boundary_center[1]))
-                    }
-                    RegisterId::BoundaryMargin => Ok(RegisterValue::Float(s.kin.boundary_margin)),
-                    RegisterId::BoundaryRayIndex => Ok(RegisterValue::U8(s.boundary_ray_index)),
-                    RegisterId::BoundaryRayRadius => {
-                        let idx = (s.boundary_ray_index as usize).min(MAX_FLASH_LUT_POINTS - 1);
-                        Ok(RegisterValue::Float(s.kin.boundary_r_max[idx]))
-                    }
-                    RegisterId::Calib2DRayProgress => Ok(RegisterValue::U8(s.calib_2d_progress)),
-                    RegisterId::OuterPidBeta_Ramp => {
-                        Ok(RegisterValue::Float(s.kin.outer_pid_beta[4]))
-                    }
-                    RegisterId::AdrcAlphaOmegaC => Ok(RegisterValue::Float(s.kin.adrc_alpha[0])),
-                    RegisterId::AdrcAlphaOmegaO => Ok(RegisterValue::Float(s.kin.adrc_alpha[1])),
-                    RegisterId::AdrcAlphaB0 => Ok(RegisterValue::Float(s.kin.adrc_alpha[2])),
-                    RegisterId::AdrcAlphaLim => Ok(RegisterValue::Float(s.kin.adrc_alpha[3])),
-                    RegisterId::AdrcBetaOmegaC => Ok(RegisterValue::Float(s.kin.adrc_beta[0])),
-                    RegisterId::AdrcBetaOmegaO => Ok(RegisterValue::Float(s.kin.adrc_beta[1])),
-                    RegisterId::AdrcBetaB0 => Ok(RegisterValue::Float(s.kin.adrc_beta[2])),
-                    RegisterId::AdrcBetaLim => Ok(RegisterValue::Float(s.kin.adrc_beta[3])),
-                    RegisterId::OuterControllerAlpha => {
-                        Ok(RegisterValue::U8(s.kin.outer_controller_alpha))
-                    }
-                    RegisterId::OuterControllerBeta => {
-                        Ok(RegisterValue::U8(s.kin.outer_controller_beta))
-                    }
-                    RegisterId::DiffMatrix_T11 => Ok(RegisterValue::Float(s.kin.diff_matrix[0])),
-                    RegisterId::DiffMatrix_T12 => Ok(RegisterValue::Float(s.kin.diff_matrix[1])),
-                    RegisterId::DiffMatrix_T21 => Ok(RegisterValue::Float(s.kin.diff_matrix[2])),
-                    RegisterId::DiffMatrix_T22 => Ok(RegisterValue::Float(s.kin.diff_matrix[3])),
-                    RegisterId::LinkageL1 => Ok(RegisterValue::Float(s.kin.linkage_lengths[0])),
-                    RegisterId::LinkageL2_L4 => Ok(RegisterValue::Float3([
-                        s.kin.linkage_lengths[1],
-                        s.kin.linkage_lengths[2],
-                        s.kin.linkage_lengths[3],
-                    ])),
-                    RegisterId::LutMotMin => Ok(RegisterValue::Float(s.kin.lut_mot_min)),
-                    RegisterId::LutMotMax => Ok(RegisterValue::Float(s.kin.lut_mot_max)),
-                    RegisterId::LutPoints => Ok(RegisterValue::U16(s.kin.lut_points)),
-                    RegisterId::LutPointIndex => Ok(RegisterValue::U16(s.lut_point_index)),
-                    RegisterId::LutPointValue => {
-                        let idx = (s.lut_point_index as usize).min(MAX_FLASH_LUT_POINTS - 1);
-                        Ok(RegisterValue::Float(s.kin.lut_table[idx]))
-                    }
-                    RegisterId::LutStatus => Ok(RegisterValue::U8(0)),
-                    RegisterId::SensorProxyBus => Ok(RegisterValue::U8(s.sensor_proxy.bus)),
-                    RegisterId::SensorProxyTarget => Ok(RegisterValue::U8(s.sensor_proxy.target)),
-                    RegisterId::SensorProxyTxLen => Ok(RegisterValue::U8(s.sensor_proxy.tx_len)),
-                    RegisterId::SensorProxyRxLen => Ok(RegisterValue::U8(s.sensor_proxy.rx_len)),
-                    RegisterId::SensorProxyData => {
-                        Ok(RegisterValue::Bytes16(s.sensor_proxy.data))
-                    }
-                    RegisterId::SensorProxyCmd => Ok(RegisterValue::U8(s.sensor_proxy.cmd)),
-                    RegisterId::SensorProxyStatus => Ok(RegisterValue::U8(s.sensor_proxy_status)),
-                    RegisterId::SensorMagX => {
-                        let sel = (s.selected_motor as usize).min(N_MOTORS.saturating_sub(1));
-                        Ok(RegisterValue::Float(s.motors[sel].mag_x))
-                    }
-                    RegisterId::SensorMagY => {
-                        let sel = (s.selected_motor as usize).min(N_MOTORS.saturating_sub(1));
-                        Ok(RegisterValue::Float(s.motors[sel].mag_y))
-                    }
-                    RegisterId::SensorMagZ => {
-                        let sel = (s.selected_motor as usize).min(N_MOTORS.saturating_sub(1));
-                        Ok(RegisterValue::Float(s.motors[sel].mag_z))
-                    }
-                    RegisterId::SensorMagNorm => {
-                        let sel = (s.selected_motor as usize).min(N_MOTORS.saturating_sub(1));
-                        Ok(RegisterValue::Float(s.motors[sel].mag_norm))
-                    }
-                    _ => Err(RegisterError::InvalidPayload),
-                }
+            _ => SHARED_DC.lock(|dc| {
+                barefoc_drivers::comms::bridge::read_runner_register(&dc.borrow(), id)
             }),
-            _ => Err(RegisterError::InvalidPayload),
         }
     }
 
@@ -480,184 +257,18 @@ impl RegisterBridge for SharedServoState {
         }
         match (id, value) {
             (RegisterId::MotorAddress, RegisterValue::U8(v)) => {
-                if (0x08..=0x77).contains(&v) {
+                if barefoc_core::is_valid_node_id(v) {
                     ACTIVE_NODE_ID.store(v, Ordering::Relaxed);
                 }
                 Ok(())
             }
             (id, value) => {
-                SHARED_DC.lock(|dc| {
-                    let mut s = dc.borrow_mut();
-                    match (id, value) {
-                        (RegisterId::TransmissionType, RegisterValue::U8(v)) => {
-                            s.kin.transmission_type = v
-                        }
-                        (RegisterId::GearRatio, RegisterValue::Float(v)) => s.kin.gear_ratio = v,
-                        (RegisterId::BacklashDelta, RegisterValue::Float(v)) => {
-                            s.kin.backlash_delta = v
-                        }
-                        (RegisterId::OmegaThresh, RegisterValue::Float(v)) => {
-                            s.kin.omega_thresh = v
-                        }
-                        (RegisterId::TorsionalStiffness, RegisterValue::Float(v)) => {
-                            s.kin.torsional_stiffness = v
-                        }
-                        (RegisterId::JointOffsetAlpha, RegisterValue::Float(v)) => {
-                            s.kin.joint_offset_alpha = v
-                        }
-                        (RegisterId::JointOffsetBeta, RegisterValue::Float(v)) => {
-                            s.kin.joint_offset_beta = v
-                        }
-                        (RegisterId::JointTargetAlpha, RegisterValue::Float(v)) => {
-                            let off = s.kin.joint_offset_alpha;
-                            if let Some(t0) = s.joint_targets.get_mut(0) {
-                                *t0 = v + off;
-                            }
-                        }
-                        (RegisterId::JointTargetBeta, RegisterValue::Float(v)) => {
-                            let off = s.kin.joint_offset_beta;
-                            if let Some(t1) = s.joint_targets.get_mut(1) {
-                                *t1 = v + off;
-                            }
-                        }
-                        (RegisterId::OuterDownsample, RegisterValue::U8(v)) => {
-                            s.kin.outer_downsample = v.max(1)
-                        }
-                        (RegisterId::OuterPidAlpha_P, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_alpha[0] = v
-                        }
-                        (RegisterId::OuterPidAlpha_I, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_alpha[1] = v
-                        }
-                        (RegisterId::OuterPidAlpha_D, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_alpha[2] = v
-                        }
-                        (RegisterId::OuterPidAlpha_Lim, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_alpha[3] = v
-                        }
-                        (RegisterId::OuterPidAlpha_Ramp, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_alpha[4] = v
-                        }
-                        (RegisterId::OuterPidBeta_P, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_beta[0] = v
-                        }
-                        (RegisterId::OuterPidBeta_I, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_beta[1] = v
-                        }
-                        (RegisterId::OuterPidBeta_D, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_beta[2] = v
-                        }
-                        (RegisterId::OuterPidBeta_Lim, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_beta[3] = v
-                        }
-                        (RegisterId::OuterPidBeta_Ramp, RegisterValue::Float(v)) => {
-                            s.kin.outer_pid_beta[4] = v
-                        }
-                        (RegisterId::AdrcAlphaOmegaC, RegisterValue::Float(v)) => {
-                            s.kin.adrc_alpha[0] = v
-                        }
-                        (RegisterId::AdrcAlphaOmegaO, RegisterValue::Float(v)) => {
-                            s.kin.adrc_alpha[1] = v
-                        }
-                        (RegisterId::AdrcAlphaB0, RegisterValue::Float(v)) => {
-                            s.kin.adrc_alpha[2] = v
-                        }
-                        (RegisterId::AdrcAlphaLim, RegisterValue::Float(v)) => {
-                            s.kin.adrc_alpha[3] = v
-                        }
-                        (RegisterId::AdrcBetaOmegaC, RegisterValue::Float(v)) => {
-                            s.kin.adrc_beta[0] = v
-                        }
-                        (RegisterId::AdrcBetaOmegaO, RegisterValue::Float(v)) => {
-                            s.kin.adrc_beta[1] = v
-                        }
-                        (RegisterId::AdrcBetaB0, RegisterValue::Float(v)) => {
-                            s.kin.adrc_beta[2] = v
-                        }
-                        (RegisterId::AdrcBetaLim, RegisterValue::Float(v)) => {
-                            s.kin.adrc_beta[3] = v
-                        }
-                        (RegisterId::OuterControllerAlpha, RegisterValue::U8(v)) => {
-                            s.kin.outer_controller_alpha = v.min(1)
-                        }
-                        (RegisterId::OuterControllerBeta, RegisterValue::U8(v)) => {
-                            s.kin.outer_controller_beta = v.min(1)
-                        }
-                        (RegisterId::DiffMatrix_T11, RegisterValue::Float(v)) => {
-                            s.kin.diff_matrix[0] = v
-                        }
-                        (RegisterId::DiffMatrix_T12, RegisterValue::Float(v)) => {
-                            s.kin.diff_matrix[1] = v
-                        }
-                        (RegisterId::DiffMatrix_T21, RegisterValue::Float(v)) => {
-                            s.kin.diff_matrix[2] = v
-                        }
-                        (RegisterId::DiffMatrix_T22, RegisterValue::Float(v)) => {
-                            s.kin.diff_matrix[3] = v
-                        }
-                        (RegisterId::BoundaryEnabled, RegisterValue::U8(v)) => {
-                            s.kin.boundary_enabled = v != 0
-                        }
-                        (RegisterId::HomingMode, RegisterValue::U8(v)) => {
-                            s.kin.homing_mode = v.min(1)
-                        }
-                        (RegisterId::BoundaryCenterAlpha, RegisterValue::Float(v)) => {
-                            s.kin.boundary_center[0] = v
-                        }
-                        (RegisterId::BoundaryCenterBeta, RegisterValue::Float(v)) => {
-                            s.kin.boundary_center[1] = v
-                        }
-                        (RegisterId::BoundaryMargin, RegisterValue::Float(v)) => {
-                            s.kin.boundary_margin = v.max(0.0)
-                        }
-                        (RegisterId::BoundaryRayIndex, RegisterValue::U8(v)) => {
-                            s.boundary_ray_index = v.min((MAX_FLASH_LUT_POINTS - 1) as u8)
-                        }
-                        (RegisterId::BoundaryRayRadius, RegisterValue::Float(v)) => {
-                            let idx =
-                                (s.boundary_ray_index as usize).min(MAX_FLASH_LUT_POINTS - 1);
-                            s.kin.boundary_r_max[idx] = v.max(0.0);
-                        }
-                        (RegisterId::LinkageL1, RegisterValue::Float(v)) => {
-                            s.kin.linkage_lengths[0] = v
-                        }
-                        (RegisterId::LinkageL2_L4, RegisterValue::Float3(v)) => {
-                            s.kin.linkage_lengths[1] = v[0];
-                            s.kin.linkage_lengths[2] = v[1];
-                            s.kin.linkage_lengths[3] = v[2];
-                        }
-                        (RegisterId::LutMotMin, RegisterValue::Float(v)) => s.kin.lut_mot_min = v,
-                        (RegisterId::LutMotMax, RegisterValue::Float(v)) => s.kin.lut_mot_max = v,
-                        (RegisterId::LutPointIndex, RegisterValue::U16(v)) => {
-                            s.lut_point_index = v.min((MAX_FLASH_LUT_POINTS - 1) as u16);
-                        }
-                        (RegisterId::LutPointValue, RegisterValue::Float(v)) => {
-                            let idx = (s.lut_point_index as usize).min(MAX_FLASH_LUT_POINTS - 1);
-                            s.kin.lut_table[idx] = v;
-                            if (idx as u16) + 1 > s.kin.lut_points {
-                                s.kin.lut_points = (idx as u16) + 1;
-                            }
-                        }
-                        (RegisterId::SensorProxyBus, RegisterValue::U8(v)) => {
-                            s.sensor_proxy.bus = v;
-                        }
-                        (RegisterId::SensorProxyTarget, RegisterValue::U8(v)) => {
-                            s.sensor_proxy.target = v;
-                        }
-                        (RegisterId::SensorProxyTxLen, RegisterValue::U8(v)) => {
-                            s.sensor_proxy.tx_len = v.min(barefoc_core::SENSOR_PROXY_MAX_LEN as u8);
-                        }
-                        (RegisterId::SensorProxyRxLen, RegisterValue::U8(v)) => {
-                            s.sensor_proxy.rx_len = v.min(barefoc_core::SENSOR_PROXY_MAX_LEN as u8);
-                        }
-                        (RegisterId::SensorProxyData, RegisterValue::Bytes16(data)) => {
-                            s.sensor_proxy.data = data;
-                        }
-                        (RegisterId::SensorProxyCmd, RegisterValue::U8(v)) => {
-                            s.sensor_proxy.cmd = v;
-                        }
-                        _ => {}
-                    }
+                let _ = SHARED_DC.lock(|dc| {
+                    barefoc_drivers::comms::bridge::write_runner_register(
+                        &mut dc.borrow_mut(),
+                        id,
+                        value,
+                    )
                 });
                 Ok(())
             }

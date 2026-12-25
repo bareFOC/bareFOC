@@ -105,12 +105,7 @@ macro_rules! assemble_motor_channels {
             // Ensure PA4/PA5/PA6 analog mode is enabled for LowSideFocAdc.
             #[cfg(mcu_stm32h503cb)]
             {
-                use embassy_stm32::pac;
-                pac::GPIOA.moder().modify(|w| {
-                    w.set_moder(4, pac::gpio::vals::Moder::Analog);
-                    w.set_moder(5, pac::gpio::vals::Moder::Analog);
-                    w.set_moder(6, pac::gpio::vals::Moder::Analog);
-                });
+                barefoc_stm32::stm32h5::platform::configure_pa4_pa5_pa6_analog();
             }
 
             let mut encoder = encoder;
@@ -173,30 +168,7 @@ macro_rules! assemble_motor_channels {
 
             rprintln!("Miniata Ortega FOC ready (DISARMED). Cmds: E<rad/s>[,<sec>] s I<iq> D<id> C<accel> V<vlim> U<vbus> R<r_eff> G<gamma> L<min_lock> P<pll_kp> K<pll_ki>");
 
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct OrtegaSnap {
-                est_el: i16,
-                mt_el: i16,
-                ol_rpm: i16,
-                est_rpm: i16,
-                mt_rpm: i16,
-                iq_ma: i16,
-                uq_mv: i16,
-                conf: i16,
-                act_mag_uwb: i16,
-                mag_conf: i16,
-                vel_conf: i16,
-                resid_mv: i16,
-                est_err: i16,
-                vbus_cv: i16,
-            }
-            #[repr(C)]
-            struct FlightRec {
-                magic: u32,
-                count: u32,
-                entries: [OrtegaSnap; 64],
-            }
+            use barefoc_core::common::diagnostics::{FlightRec, OrtegaSnap, TraceRec, TraceSnap};
             const FLIGHT_SIZE: usize = core::mem::size_of::<FlightRec>();
             #[link_section = ".uninit"]
             static mut FLIGHT_REC_MEM: core::mem::MaybeUninit<[u8; FLIGHT_SIZE]> =
@@ -204,24 +176,6 @@ macro_rules! assemble_motor_channels {
             // Open-loop BEMF trace recorder (reviewer §4): 64 samples captured
             // in .uninit SRAM so RTT ring wrap cannot drop them; read back
             // over SWD after the run (symbol TRACE_REC_MEM).
-            #[repr(C)]
-            struct TraceSnap {
-                fsec: i16,
-                phf_mv: i16,
-                cm_mv: i16,
-                df_mv: i16,
-                df2_mv: i16,
-                exp_r: i16,
-                arm: i16,
-                fired: i16,
-                mt_el_deg: i16,
-            }
-            #[repr(C)]
-            struct TraceRec {
-                magic: u32,
-                count: u32,
-                entries: [TraceSnap; 64],
-            }
             const TRACE_SIZE: usize = core::mem::size_of::<TraceRec>();
             #[link_section = ".uninit"]
             static mut TRACE_REC_MEM: core::mem::MaybeUninit<[u8; TRACE_SIZE]> =
@@ -230,29 +184,25 @@ macro_rules! assemble_motor_channels {
             let trace_rec = unsafe { &mut *(core::ptr::addr_of_mut!(TRACE_REC_MEM) as *mut TraceRec) };
             // SAFETY: Single-threaded Embassy main task owns FLIGHT_REC_MEM in .uninit SRAM.
             let flight = unsafe { &mut *(core::ptr::addr_of_mut!(FLIGHT_REC_MEM) as *mut FlightRec) };
-            if flight.magic == 0x4F52_5447 && flight.count > 0 && flight.count <= 64 {
-                let n = flight.count as usize;
-                rprintln!("[FLIGHT] dumping {} samples from previous run:", n);
-                for idx in 0..n {
-                    let s = flight.entries[idx];
+            if let Some(entries) = flight.valid_entries() {
+                rprintln!("[FLIGHT] dumping {} samples from previous run:", entries.len());
+                for (idx, s) in entries.iter().enumerate() {
                     rprintln!(
                         "[FLIGHT {}] est_el={} mt_el={} | ol_rpm={} est_rpm={} mt_rpm={} | iq={}mA uq={}mV conf={}",
                         idx, s.est_el, s.mt_el, s.ol_rpm, s.est_rpm, s.mt_rpm, s.iq_ma, s.uq_mv, s.conf
                     );
                 }
-                flight.magic = 0;
+                flight.clear();
             }
-            if trace_rec.magic == 0x5452_4143 && trace_rec.count > 0 && trace_rec.count <= 64 {
-                let n = trace_rec.count as usize;
-                rprintln!("[TRACE] dumping {} samples from previous run:", n);
-                for idx in 0..n {
-                    let s = &trace_rec.entries[idx];
+            if let Some(entries) = trace_rec.valid_entries() {
+                rprintln!("[TRACE] dumping {} samples from previous run:", entries.len());
+                for (idx, s) in entries.iter().enumerate() {
                     rprintln!(
                         "[TRACE {}] fsec={} phf={} cm={} df={} df2={} expR={} arm={} fired={} mt_el={}",
                         idx, s.fsec, s.phf_mv, s.cm_mv, s.df_mv, s.df2_mv, s.exp_r, s.arm, s.fired, s.mt_el_deg
                     );
                 }
-                trace_rec.magic = 0;
+                trace_rec.clear();
             }
 
             let mut armed = false;
@@ -297,138 +247,123 @@ macro_rules! assemble_motor_channels {
                 {
                     if let Ok(line) = core::str::from_utf8(&cmd_buf[..pos]) {
                         let t = line.trim();
-                        if !t.is_empty() {
-                            let b0 = t.as_bytes()[0];
-                            let arg = t[1..].trim();
-                            match b0 {
-                                b's' | b'S' => {
+                        if let Some(parsed) = barefoc_commander::sensorless::parse_sensorless_cmd(t) {
+                            use barefoc_commander::sensorless::SensorlessCmd;
+                            let (b0, arg) = match parsed {
+                                SensorlessCmd::Stop => {
                                     armed = false;
                                     driver.disable();
                                     rprintln!("[CMD] disarmed");
+                                    (0, "")
                                 }
-                                b'I' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.iq_if_amps = v.clamp(0.0, 3.5);
-                                        rprintln!("[CMD] iq_if={}mA", (sensorless.iq_if_amps * 1000.0) as i32);
+                                SensorlessCmd::SetIq(v) => {
+                                    sensorless.iq_if_amps = v.clamp(0.0, 3.5);
+                                    rprintln!("[CMD] iq_if={}mA", (sensorless.iq_if_amps * 1000.0) as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetId(v) => {
+                                    sensorless.id_if_amps = v.clamp(0.0, 2.5);
+                                    rprintln!("[CMD] id_if={}mA", (sensorless.id_if_amps * 1000.0) as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetAccel(v) => {
+                                    sensorless.ramp_accel_elec_rad_s2 = v.clamp(0.5, 500.0);
+                                    rprintln!("[CMD] accel={}rad/s2", sensorless.ramp_accel_elec_rad_s2 as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetVoltageLimit(v) => {
+                                    voltage_limit = v.clamp(0.2, 12.0);
+                                    driver.params_mut().voltage_limit = voltage_limit;
+                                    rprintln!("[CMD] vlim={}mV", (voltage_limit * 1000.0) as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetVbus(v) => {
+                                    supply_voltage = v.clamp(3.0, 24.0);
+                                    driver.params_mut().voltage_power_supply = supply_voltage;
+                                    rprintln!("[CMD] vbus={}mV", (supply_voltage * 1000.0) as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetResistance(v) => {
+                                    sensorless.ortega.set_r_eff(v);
+                                    rprintln!("[CMD] r_eff={}mOhm", (sensorless.ortega.config().r_eff_ohm * 1000.0) as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetGamma(v) => {
+                                    sensorless.ortega.config.gamma = v;
+                                    rprintln!("[CMD] gamma={}", sensorless.ortega.config().gamma as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetMinLock(v) => {
+                                    sensorless.ortega.config.min_lock_elec_vel_rad_s = v.max(0.0);
+                                    rprintln!("[CMD] min_lock={}rad/s", sensorless.ortega.config().min_lock_elec_vel_rad_s as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetPllKp(v) => {
+                                    sensorless.ortega.config.pll_kp = v;
+                                    rprintln!("[CMD] pll_kp={}", sensorless.ortega.config().pll_kp as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetPllKi(v) => {
+                                    sensorless.ortega.config.pll_ki = v;
+                                    rprintln!("[CMD] pll_ki={}", sensorless.ortega.config().pll_ki as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetLqMicroH(v) => {
+                                    sensorless.ortega.config.l_q_h = (v * 1.0e-6).max(0.0);
+                                    rprintln!("[CMD] l_q={}uH", (sensorless.ortega.config.l_q_h * 1.0e6) as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetFluxLinkageMilliWb(v) => {
+                                    sensorless.ortega.config.lambda_m_wb = (v * 1.0e-3).max(1.0e-6);
+                                    rprintln!("[CMD] lambda_m={}uWb", (sensorless.ortega.config.lambda_m_wb * 1.0e6) as i32);
+                                    (0, "")
+                                }
+                                SensorlessCmd::SetDirectionSign(v) => {
+                                    if v == 0.0 {
+                                        dir_sign_auto = true;
+                                        rprintln!("[CMD] dir=auto (encoder diagnostic)");
+                                    } else {
+                                        dir_sign_auto = false;
+                                        sensorless.set_direction_sign(v);
+                                        dir_sign = sensorless.direction_sign;
+                                        rprintln!("[CMD] dir_sign={}", dir_sign as i32);
                                     }
+                                    (0, "")
                                 }
-                                b'D' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.id_if_amps = v.clamp(0.0, 2.5);
-                                        rprintln!("[CMD] id_if={}mA", (sensorless.id_if_amps * 1000.0) as i32);
-                                    }
+                                SensorlessCmd::SetBemfCrosscheck(en) => {
+                                    sensorless.ortega.config.bemf_crosscheck_enabled = en;
+                                    rprintln!("[CMD] bemf_crosscheck={}", en as i32);
+                                    (0, "")
                                 }
-                                b'C' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ramp_accel_elec_rad_s2 = v.clamp(0.5, 500.0);
-                                        rprintln!("[CMD] accel={}rad/s2", sensorless.ramp_accel_elec_rad_s2 as i32);
-                                    }
+                                SensorlessCmd::SetBemfPllGain(v) => {
+                                    sensorless.ortega.config.bemf_pll_gain = v.max(0.0);
+                                    rprintln!("[CMD] bemf_pll_gain={}", sensorless.ortega.config.bemf_pll_gain as i32);
+                                    (0, "")
                                 }
-                                b'V' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        voltage_limit = v.clamp(0.2, 12.0);
-                                        driver.params_mut().voltage_limit = voltage_limit;
-                                        rprintln!("[CMD] vlim={}mV", (voltage_limit * 1000.0) as i32);
-                                    }
+                                SensorlessCmd::SetBemfSvpwm(en) => {
+                                    sensorless.ortega.config.bemf_svpwm_enabled = en;
+                                    rprintln!("[CMD] bemf_svpwm_feed={}", en as i32);
+                                    (0, "")
                                 }
-                                b'U' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        supply_voltage = v.clamp(3.0, 24.0);
-                                        driver.params_mut().voltage_power_supply = supply_voltage;
-                                        rprintln!("[CMD] vbus={}mV", (supply_voltage * 1000.0) as i32);
-                                    }
+                                SensorlessCmd::SetBemfVelFusionGain(v) => {
+                                    sensorless.ortega.config.bemf_vel_fusion_gain = v.max(0.0);
+                                    rprintln!("[CMD] bemf_vel_fusion_gain={}", sensorless.ortega.config.bemf_vel_fusion_gain as i32);
+                                    (0, "")
                                 }
-                                b'R' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.set_r_eff(v);
-                                        rprintln!("[CMD] r_eff={}mOhm", (sensorless.ortega.config().r_eff_ohm * 1000.0) as i32);
-                                    }
+                                SensorlessCmd::SetDeadTimeV(v) => {
+                                    sensorless.ortega.config.v_dead_v = v.clamp(0.0, 1.0);
+                                    rprintln!("[CMD] v_dead={}mV", (sensorless.ortega.config.v_dead_v * 1000.0) as i32);
+                                    (0, "")
                                 }
-                                b'G' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.gamma = v;
-                                        rprintln!("[CMD] gamma={}", sensorless.ortega.config().gamma as i32);
-                                    }
+                                SensorlessCmd::SetEncZeroDeg(v) => {
+                                    enc_zero_el = barefoc_core::math::normalize_angle(v.to_radians());
+                                    rprintln!("[CMD] enc_zero_el={}", enc_zero_el.to_degrees() as i32);
+                                    (0, "")
                                 }
-                                b'L' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.min_lock_elec_vel_rad_s = v.max(0.0);
-                                        rprintln!("[CMD] min_lock={}rad/s", sensorless.ortega.config().min_lock_elec_vel_rad_s as i32);
-                                    }
-                                }
-                                b'P' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.pll_kp = v;
-                                        rprintln!("[CMD] pll_kp={}", sensorless.ortega.config().pll_kp as i32);
-                                    }
-                                }
-                                b'K' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.pll_ki = v;
-                                        rprintln!("[CMD] pll_ki={}", sensorless.ortega.config().pll_ki as i32);
-                                    }
-                                }
-                                b'Q' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.l_q_h = (v * 1.0e-6).max(0.0);
-                                        rprintln!("[CMD] l_q={}uH", (sensorless.ortega.config.l_q_h * 1.0e6) as i32);
-                                    }
-                                }
-                                b'M' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.lambda_m_wb = (v * 1.0e-3).max(1.0e-6);
-                                        rprintln!("[CMD] lambda_m={}uWb", (sensorless.ortega.config.lambda_m_wb * 1.0e6) as i32);
-                                    }
-                                }
-                                b'W' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        if v == 0.0 {
-                                            dir_sign_auto = true;
-                                            rprintln!("[CMD] dir=auto (encoder diagnostic)");
-                                        } else {
-                                            dir_sign_auto = false;
-                                            sensorless.set_direction_sign(v);
-                                            dir_sign = sensorless.direction_sign;
-                                            rprintln!("[CMD] dir_sign={}", dir_sign as i32);
-                                        }
-                                    }
-                                }
-                                b'B' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.bemf_crosscheck_enabled = v > 0.5;
-                                        rprintln!("[CMD] bemf_crosscheck={}", sensorless.ortega.config.bemf_crosscheck_enabled as i32);
-                                    }
-                                }
-                                b'b' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.bemf_pll_gain = v.max(0.0);
-                                        rprintln!("[CMD] bemf_pll_gain={}", sensorless.ortega.config.bemf_pll_gain as i32);
-                                    }
-                                }
-                                b'Y' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.bemf_svpwm_enabled = v > 0.5;
-                                        rprintln!("[CMD] bemf_svpwm_feed={}", sensorless.ortega.config.bemf_svpwm_enabled as i32);
-                                    }
-                                }
-                                b'v' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.bemf_vel_fusion_gain = v.max(0.0);
-                                        rprintln!("[CMD] bemf_vel_fusion_gain={}", sensorless.ortega.config.bemf_vel_fusion_gain as i32);
-                                    }
-                                }
-                                b'x' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        sensorless.ortega.config.v_dead_v = v.clamp(0.0, 1.0);
-                                        rprintln!("[CMD] v_dead={}mV", (sensorless.ortega.config.v_dead_v * 1000.0) as i32);
-                                    }
-                                }
-                                b'o' => {
-                                    if let Ok(v) = barefoc_commander::parse_f32(arg) {
-                                        enc_zero_el = barefoc_core::math::normalize_angle(v.to_radians());
-                                        rprintln!("[CMD] enc_zero_el={}", enc_zero_el.to_degrees() as i32);
-                                    }
-                                }
+                                SensorlessCmd::Other { code, arg } => (code, arg),
+                            };
+                            match b0 {
+                                0 => {}
                                 b'J' => {
                                     // Onboard ADC diagnostic (no scope/meter):
                                     // 1) OC5 hardware-trigger activity: count regular
@@ -615,8 +550,7 @@ macro_rules! assemble_motor_channels {
                                     sensorless.reset();
                                     let ea0 = barefoc_core::math::normalize_angle(a1 * pole_pairs * sdir - zero_el);
                                     sensorless.ortega.reset(ea0, 0.0);
-                                    flight.magic = 0x4F52_5447;
-                                    flight.count = 0;
+                                    flight.begin();
                                     let mut shadow_i_ab = (0.0f32, 0.0f32);
                                     let mut shadow_est = sensorless.ortega.diagnostics();
                                     let mut f_est_out = barefoc_core::motor::EstimatorOutput {
@@ -889,8 +823,7 @@ macro_rules! assemble_motor_channels {
                                     low_side_adc.init();
                                     low_side_adc.calibrate_zero_offsets(16);
                                     sensorless.reset();
-                                    flight.magic = 0x4F52_5447;
-                                    flight.count = 0;
+                                    flight.begin();
                                     let v = (voltage_limit * 0.5).min(0.6).max(0.2);
                                     let mut shadow_i = (0.0f32, 0.0f32);
                                     encoder.update(clock);
@@ -1234,8 +1167,7 @@ macro_rules! assemble_motor_channels {
                                     };
                                     let vel_mech = barefoc_commander::parse_f32(vel_s).unwrap_or(70.0);
                                     let dur_s = dur_s.clamp(2.0, 120.0);
-                                    trace_rec.count = 0;
-                                    trace_rec.magic = 0x5452_4143;
+                                    trace_rec.begin();
                                     driver.enable();
                                     low_side_adc.init();
                                     low_side_adc.calibrate_zero_offsets(16);
@@ -1676,8 +1608,7 @@ macro_rules! assemble_motor_channels {
                                             sensorless.align_ticks = 40_000; // 2 s at 20 kHz: let a geared/cogging rotor settle onto the field
                                             wait_misses = 0;
                                             enc_prev_us = 0;
-                                            flight.magic = 0x4F52_5447;
-                                            flight.count = 0;
+                                            flight.begin();
                                             armed = true;
                                         }
                                         target_elec_vel = vel_mech * pole_pairs;

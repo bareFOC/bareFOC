@@ -16,6 +16,7 @@ fn emit_check_cfg() {
         "bus_i3c",
         "bus_i2c",
         "bus_uart",
+        "bus_uart_multibus",
         "bus_can",
         "drv_drv8411a",
         "drv_drv8316",
@@ -173,6 +174,7 @@ fn main() {
         "i3c" => println!("cargo:rustc-cfg=bus_i3c"),
         "i2c" => println!("cargo:rustc-cfg=bus_i2c"),
         "uart" => println!("cargo:rustc-cfg=bus_uart"),
+        "uart-multibus" => println!("cargo:rustc-cfg=bus_uart_multibus"),
         "can" | "fdcan" => println!("cargo:rustc-cfg=bus_can"),
         _ => {}
     }

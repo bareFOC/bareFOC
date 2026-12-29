@@ -2,17 +2,15 @@ use core::sync::atomic::Ordering;
 
 use barefoc_core::control_table::{
     CMD_SAVE_CONFIG, CMD_SCAN_SENSORS, REG_SCAN_SENSOR0, REG_SCAN_SENSOR1, REG_SCAN_SENSOR2,
-    REG_SCAN_SENSOR3, REG_SCAN_SENSOR_COUNT, REG_SENSOR0_BUS_ADDR, REG_SENSOR0_TYPE,
-    SCAN_SENSOR_RECORD_SIZE, SCAN_SENSOR_SLOTS,
+    REG_SCAN_SENSOR3, REG_SCAN_SENSOR_COUNT, SCAN_SENSOR_RECORD_SIZE, SCAN_SENSOR_SLOTS,
 };
 use barefoc_drivers::comms::RegisterBridge;
 use barefoc_multibus::profile::{
-    multi_motor_profile_into, register_save_config_hook,
-    register_sensor_map_hook, sync_rw_from_bridge_multi, MultiMotorState,
+    multi_motor_profile_into, register_save_config_hook, register_sensor_map_hook, MultiMotorState,
 };
 use barefoc_multibus::table::HookResult;
 use barefoc_multibus::transport::RegServer;
-use barefoc_multibus::{register_coupling_mask_hook, REG_COUPLING_MASK_OFFSET};
+use barefoc_multibus::register_coupling_mask_hook;
 #[cfg(bus_i3c)]
 use barefoc_stm32::bus_target_i3c::{ServiceOutcome, Stm32I3cTarget};
 #[cfg(bus_i2c)]
@@ -295,20 +293,8 @@ fn name_write_hook<const N: usize, B: RegisterBridge>(
     offset: u16,
     bytes: &[u8],
 ) -> HookResult {
-    let mut tmp = [0u8; 16];
-    let n = bytes.len().min(tmp.len());
-    tmp[..n].copy_from_slice(&bytes[..n]);
-    let s = core::str::from_utf8(tmp.split(|&b| b == 0).next().unwrap_or(&[])).unwrap_or("");
     SHARED_CONTROL_TABLE.lock(|ct| {
-        let mut table = ct.borrow_mut();
-        match offset {
-            barefoc_multibus::profile::REG_BOARD_NAME => table.set_board_name(s),
-            barefoc_multibus::profile::REG_JOINT0_NAME => table.set_joint_name(0, s),
-            barefoc_multibus::profile::REG_JOINT1_NAME => table.set_joint_name(1, s),
-            barefoc_multibus::profile::REG_JOINT2_NAME => table.set_joint_name(2, s),
-            barefoc_multibus::profile::REG_JOINT3_NAME => table.set_joint_name(3, s),
-            _ => {}
-        }
+        barefoc_multibus::hooks::apply_name_write(offset, bytes, &mut ct.borrow_mut());
     });
     HookResult::Applied
 }
@@ -326,19 +312,8 @@ fn sensor_angle_planes_hook<const N: usize, B: RegisterBridge>(
     offset: u16,
     bytes: &[u8],
 ) -> HookResult {
-    let base = barefoc_multibus::profile::REG_SENSOR_ANGLE_PLANES;
-    let start_slot = offset.saturating_sub(base) as usize;
-    let mut dirty = 0u8;
-    SHARED_CONTROL_TABLE.lock(|ct| {
-        let mut table = ct.borrow_mut();
-        for (i, &raw) in bytes.iter().enumerate() {
-            let slot = start_slot + i;
-            if slot < 4 {
-                let plane = if raw <= 2 { raw } else { 0 };
-                table.set_sensor_angle_plane(slot, plane);
-                dirty |= 1u8 << slot;
-            }
-        }
+    let dirty = SHARED_CONTROL_TABLE.lock(|ct| {
+        barefoc_multibus::hooks::apply_angle_planes_write(offset, bytes, &mut ct.borrow_mut())
     });
     if dirty != 0 {
         SENSOR_ANGLE_PLANE_DIRTY_MASK.fetch_or(dirty, Ordering::Release);
@@ -351,19 +326,11 @@ fn sensor_slot_config_hook<const N: usize, B: RegisterBridge>(
     offset: u16,
     bytes: &[u8],
 ) -> HookResult {
-    const OFF_T0: u16 = barefoc_drivers::comms::registers::RegisterId::Sensor0Type.aligned_offset();
-    const OFF_A0: u16 = barefoc_drivers::comms::registers::RegisterId::Sensor0BusAddr.aligned_offset();
-    if let Some(&val) = bytes.first() {
-        let ct_reg = if offset >= OFF_T0 && offset < OFF_T0 + 16 {
-            Some(REG_SENSOR0_TYPE + ((offset - OFF_T0) as usize / 4) * 0x20)
-        } else if offset >= OFF_A0 && offset < OFF_A0 + 16 {
-            Some(REG_SENSOR0_BUS_ADDR + ((offset - OFF_A0) as usize / 4))
-        } else {
-            None
-        };
-        if let Some(reg) = ct_reg {
-            SHARED_CONTROL_TABLE.lock(|ct| ct.borrow_mut().write_u8(reg, val));
-        }
+    if let (Some(&val), Some(reg)) = (
+        bytes.first(),
+        barefoc_multibus::hooks::sensor_slot_control_table_offset(offset),
+    ) {
+        SHARED_CONTROL_TABLE.lock(|ct| ct.borrow_mut().write_u8(reg, val));
     }
     HookResult::Applied
 }
@@ -373,19 +340,17 @@ fn coupling_mask_hook<const N: usize, B: RegisterBridge>(
     _offset: u16,
     bytes: &[u8],
 ) -> HookResult {
-    if !bytes.is_empty() {
-        if bytes[0] & !0x3F != 0 {
-            return HookResult::SelfClear;
+    match barefoc_multibus::hooks::validate_coupling_mask_write(bytes) {
+        Some(raw) => {
+            let mask = clamp_coupling_mask(raw);
+            SHARED_DC.lock(|s| {
+                let mut s = s.borrow_mut();
+                s.coupling_mask = mask;
+                s.kin.coupling_mask = mask;
+            });
+            HookResult::Applied
         }
-        let mask = clamp_coupling_mask(bytes[0]);
-        SHARED_DC.lock(|s| {
-            let mut s = s.borrow_mut();
-            s.coupling_mask = mask;
-            s.kin.coupling_mask = mask;
-        });
-        HookResult::Applied
-    } else {
-        HookResult::SelfClear
+        None => HookResult::SelfClear,
     }
 }
 
@@ -394,18 +359,18 @@ fn sensor_map_hook<const N: usize, B: RegisterBridge>(
     _offset: u16,
     bytes: &[u8],
 ) -> HookResult {
-    if bytes.len() >= 4 {
-        let map4 = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        SHARED_DC.lock(|s| {
-            let mut s = s.borrow_mut();
-            for i in 0..N_MOTORS.min(4) {
-                s.sensor_map[i] = map4[i];
-            }
-            s.kin.sensor_map = map4;
-        });
-        HookResult::Applied
-    } else {
-        HookResult::SelfClear
+    match barefoc_multibus::hooks::decode_sensor_map_write(bytes) {
+        Some(map4) => {
+            SHARED_DC.lock(|s| {
+                let mut s = s.borrow_mut();
+                for i in 0..N_MOTORS.min(4) {
+                    s.sensor_map[i] = map4[i];
+                }
+                s.kin.sensor_map = map4;
+            });
+            HookResult::Applied
+        }
+        None => HookResult::SelfClear,
     }
 }
 
@@ -492,15 +457,7 @@ static mut UART_MULTIBUS_TARGET_STORE: core::mem::MaybeUninit<UartMultibusTarget
 
 #[cfg(bus_uart_multibus)]
 fn parse_bsp_pin(meta: &crate::bsp::PinMeta) -> (char, u8) {
-    let name = meta.name.trim();
-    let mut chars = name.chars();
-    let mut port = chars.next().unwrap_or('A').to_ascii_uppercase();
-    if port == 'P' {
-        port = chars.next().unwrap_or('A').to_ascii_uppercase();
-    }
-    let rest: String = chars.collect();
-    let pin = rest.trim_start_matches('_').parse::<u8>().unwrap_or(0);
-    (port, pin)
+    barefoc_multibus::hooks::parse_pin_label(meta.name)
 }
 
 /// Map the generated `PIN_COMM_*` BSP constants onto the HAL's pin config.
@@ -645,39 +602,16 @@ fn latch_write_phase_to_shared_dc(map: &mut TargetMap) {
     apply_shared_dc_latch(sel, motors);
 }
 
-// Compile-time packed offsets for the sync path: `aligned_offset()` is a
-// `const fn` linear search over `RegisterId::ALL`; binding these as `const`
-// forces compile-time evaluation so the (interrupt-masked) sync window
-// never pays the search. Canonical→packed translation cost is zero here.
-const OFF_CALIB_CMD: u16 =
-    barefoc_drivers::comms::registers::RegisterId::CalibCommand.aligned_offset();
-const OFF_SENSOR_PROXY_DATA: u16 =
-    barefoc_drivers::comms::registers::RegisterId::SensorProxyData.aligned_offset();
-const OFF_SENSOR_PROXY_STATUS: u16 =
-    barefoc_drivers::comms::registers::RegisterId::SensorProxyStatus.aligned_offset();
-const OFF_SAMPLE_TS: u16 =
-    barefoc_drivers::comms::registers::RegisterId::SampleTimestampUs.aligned_offset();
-const OFF_SAMPLE_LOOP: u16 =
-    barefoc_drivers::comms::registers::RegisterId::SampleLoopTimeUs.aligned_offset();
-const OFF_RAW_ANGLE: u16 =
-    barefoc_drivers::comms::registers::RegisterId::RawSensorAngle.aligned_offset();
-const OFF_PHASE_CUR_A: u16 =
-    barefoc_drivers::comms::registers::RegisterId::PhaseCurrentA.aligned_offset();
-const OFF_PHASE_CUR_B: u16 =
-    barefoc_drivers::comms::registers::RegisterId::PhaseCurrentB.aligned_offset();
-const OFF_PHASE_CUR_C: u16 =
-    barefoc_drivers::comms::registers::RegisterId::PhaseCurrentC.aligned_offset();
-
 /// Incremental telemetry sync that yields `BASEPRI=0x10` between small batches
 /// of registers so `TIM7` (`P1`) can service `ADDR`/`STOPF`/`prefill_read`
 /// within tens of microseconds instead of being masked for ~3.5 ms.
 #[cfg(bus_i2c)]
 fn sync_telemetry_into_target_chunked() {
-    use barefoc_drivers::comms::registers::RegisterId;
-    use barefoc_multibus::profile::REG_MOTOR_SELECT;
+    use barefoc_multibus::hooks::{
+        sync_hil_telemetry_chunked, sync_lut_metadata, sync_mag_slots_chunked, sync_proxy_results,
+        sync_read_only_registers_chunked, sync_rw_block, sync_scan_results, HilTelemetrySnapshot,
+    };
 
-    // 1. Copy shared state outside `BASEPRI=0x10` (or with short locks),
-    //    then apply header + HIL telemetry in one short critical window.
     let (dc_motors, dc_coupling, dc_smap) = SHARED_DC.lock(|s| {
         let s = s.borrow();
         let mut smap4 = [0u8; 4];
@@ -689,39 +623,29 @@ fn sync_telemetry_into_target_chunked() {
     let rw_dirty = RW_SYNC_NEEDED.swap(false, Ordering::AcqRel);
     let scan_dirty = SCAN_RESULTS_DIRTY.swap(false, Ordering::AcqRel);
     let proxy_dirty = SENSOR_PROXY_RESULT_DIRTY.swap(false, Ordering::AcqRel);
-    let (ts, loop_us, raw_angle, ia, ib, ic) = SHARED_CONTROL_TABLE.lock(|ct| {
+    let hil = SHARED_CONTROL_TABLE.lock(|ct| {
         let t = ct.borrow();
-        (
-            t.sample_timestamp_us(),
-            t.sample_loop_time_us(),
-            t.raw_sensor_angle(),
-            t.phase_current_a(),
-            t.phase_current_b(),
-            t.phase_current_c(),
-        )
+        HilTelemetrySnapshot {
+            sample_ts_us: t.sample_timestamp_us(),
+            sample_loop_us: t.sample_loop_time_us(),
+            raw_sensor_angle: t.raw_sensor_angle(),
+            phase_current_a: t.phase_current_a(),
+            phase_current_b: t.phase_current_b(),
+            phase_current_c: t.phase_current_c(),
+        }
     });
 
     let (live_selected, handler_rw_dirty) = with_i2c2_map(|target| {
         let map = target.server_mut().map_mut();
-        // `map.handler().selected()` is authoritative for host MotorSelect
-        // writes (updated in TIM7). Never revert it to a stale `SHARED_DC`
-        // snapshot taken before a concurrent write.
-        let sel = map.handler().selected();
-        let dirty = map.handler().rw_dirty;
-        (sel, dirty)
+        (map.handler().selected(), map.handler().rw_dirty)
     });
     let write_pending = WRITE_FRAME_PENDING.load(Ordering::Acquire);
     for i in 0..N_MOTORS {
         with_i2c2_map(|target| {
             let dst = &mut target.server_mut().map_mut().handler().motors[i].0;
             if rw_dirty && !write_pending {
-                // Firmware explicitly changed RW state (e.g. calib finish,
-                // fault disarm, calib_cmd clear): push the full snapshot.
                 *dst = dc_motors[i];
             } else {
-                // Normal telemetry sync: only refresh runner-owned RO fields
-                // so a concurrent TIM7 host write (`enabled`, `calib_cmd`,
-                // `target`, `controller_mode`, ...) is never clobbered.
                 dst.copy_ro_from(&dc_motors[i]);
             }
         });
@@ -729,48 +653,29 @@ fn sync_telemetry_into_target_chunked() {
     if (rw_dirty || handler_rw_dirty) && !write_pending {
         with_i2c2_map(|target| {
             let map = target.server_mut().map_mut();
-            sync_rw_from_bridge_multi(map);
-            let _ = map.set(REG_COUPLING_MASK_OFFSET, &[dc_coupling]);
-            let _ = map.set(REG_SENSOR_MAP_MULTIBUS, &dc_smap);
-            if rw_dirty {
+            let calib_cmd = if rw_dirty {
                 let sel = (map.handler().selected() as usize).min(N_MOTORS - 1);
-                let _ = map.set(OFF_CALIB_CMD, &[dc_motors[sel].calib_cmd]);
-            }
+                Some(dc_motors[sel].calib_cmd)
+            } else {
+                None
+            };
+            sync_rw_block(map, dc_coupling, &dc_smap, calib_cmd);
         });
     } else if rw_dirty && write_pending {
-        // Defer firmware RW push until TIM7 drains the pending host frame.
         RW_SYNC_NEEDED.store(true, Ordering::Release);
     }
-    for (off, bytes) in [
-        (OFF_SAMPLE_TS, &ts.to_le_bytes()[..]),
-        (OFF_SAMPLE_LOOP, &loop_us.to_le_bytes()[..]),
-        (OFF_RAW_ANGLE, &raw_angle.to_le_bytes()[..]),
-        (OFF_PHASE_CUR_A, &ia.to_le_bytes()[..]),
-        (OFF_PHASE_CUR_B, &ib.to_le_bytes()[..]),
-        (OFF_PHASE_CUR_C, &ic.to_le_bytes()[..]),
-    ] {
-        with_i2c2_map(|target| {
-            let _ = target.server_mut().map_mut().set(off, bytes);
-        });
+
+    sync_hil_telemetry_chunked(&hil, |f| {
+        with_i2c2_map(|target| f(target.server_mut().map_mut()));
+    });
+
+    let mut mags = [[0.0f32; 4]; 4];
+    for (idx, m) in dc_motors.iter().take(4).enumerate() {
+        mags[idx] = [m.mag_x, m.mag_y, m.mag_z, m.mag_norm];
     }
-    let mag_slots = [
-        barefoc_multibus::profile::REG_MAG_SLOT0,
-        barefoc_multibus::profile::REG_MAG_SLOT1,
-        barefoc_multibus::profile::REG_MAG_SLOT2,
-        barefoc_multibus::profile::REG_MAG_SLOT3,
-    ];
-    for (idx, &slot_off) in mag_slots.iter().enumerate() {
-        let mut buf = [0u8; 16];
-        if let Some(m) = dc_motors.get(idx) {
-            buf[0..4].copy_from_slice(&m.mag_x.to_le_bytes());
-            buf[4..8].copy_from_slice(&m.mag_y.to_le_bytes());
-            buf[8..12].copy_from_slice(&m.mag_z.to_le_bytes());
-            buf[12..16].copy_from_slice(&m.mag_norm.to_le_bytes());
-        }
-        with_i2c2_map(|target| {
-            let _ = target.server_mut().map_mut().set(slot_off, &buf);
-        });
-    }
+    sync_mag_slots_chunked(&mags, |f| {
+        with_i2c2_map(|target| f(target.server_mut().map_mut()));
+    });
 
     if scan_dirty {
         let (count, records) = SHARED_CONTROL_TABLE.lock(|ct| {
@@ -792,15 +697,7 @@ fn sync_telemetry_into_target_chunked() {
             }
             (count, recs)
         });
-        const OFF_COUNT: u16 = RegisterId::ScanSensorCount.aligned_offset();
-        const OFF_S0: u16 = RegisterId::ScanSensor0.aligned_offset();
-        with_i2c2_map(|target| {
-            let map = target.server_mut().map_mut();
-            let _ = map.set(OFF_COUNT, &[count]);
-            for (slot, rec) in records.iter().enumerate() {
-                let _ = map.set(OFF_S0 + (slot as u16) * 4, rec);
-            }
-        });
+        with_i2c2_map(|target| sync_scan_results(target.server_mut().map_mut(), count, &records));
     }
 
     if proxy_dirty {
@@ -808,17 +705,9 @@ fn sync_telemetry_into_target_chunked() {
             let s = s.borrow();
             (s.sensor_proxy.data, s.sensor_proxy_status)
         });
-        with_i2c2_map(|target| {
-            let map = target.server_mut().map_mut();
-            let _ = map.set(OFF_SENSOR_PROXY_DATA, &data);
-            let _ = map.set(OFF_SENSOR_PROXY_STATUS, &[status]);
-            let _ = map.set(barefoc_multibus::profile::REG_I2C_PROXY_DATA, &data[..8]);
-            let _ = map.set(barefoc_multibus::profile::REG_I2C_PROXY_STATUS, &[status]);
-        });
+        with_i2c2_map(|target| sync_proxy_results(target.server_mut().map_mut(), &data, status));
     }
 
-    // 2. Refresh read-only telemetry registers one at a time: format outside
-    //    the critical section, then hold PRIMASK=1 only for the 4-byte copy.
     let sel = (live_selected as usize).min(N_MOTORS - 1);
     let (lut_flags, lut_len, lut_idx, lut_raw, lut_mech, lut_dirty, raw_angle_sel) =
         SHARED_SENSOR_LUTS.lock(|s| {
@@ -836,48 +725,41 @@ fn sync_telemetry_into_target_chunked() {
                 st.raw_angles[sel.min(3)],
             )
         });
+    let staged = if (lut_dirty || handler_rw_dirty) && !write_pending {
+        Some((lut_idx, lut_raw, lut_mech))
+    } else {
+        None
+    };
     with_i2c2_map(|target| {
-        let map = target.server_mut().map_mut();
-        let _ = map.set(barefoc_multibus::profile::REG_SENSOR_LUT_FLAGS, &[lut_flags]);
-        let _ = map.set(barefoc_multibus::profile::REG_SENSOR_LUT_LEN, &[lut_len]);
-        let _ = map.set(
-            barefoc_multibus::profile::REG_RAW_ANGLE,
-            &raw_angle_sel.to_le_bytes(),
+        sync_lut_metadata(
+            target.server_mut().map_mut(),
+            lut_flags,
+            lut_len,
+            raw_angle_sel,
+            staged,
         );
-        if (lut_dirty || handler_rw_dirty) && !write_pending {
-            let _ = map.set(barefoc_multibus::profile::REG_SENSOR_LUT_INDEX, &[lut_idx]);
-            let _ = map.set(
-                barefoc_multibus::profile::REG_SENSOR_LUT_RAW,
-                &lut_raw.to_le_bytes(),
-            );
-            let _ = map.set(
-                barefoc_multibus::profile::REG_SENSOR_LUT_MECH,
-                &lut_mech.to_le_bytes(),
-            );
-        }
     });
-    for id in RegisterId::ALL {
-        let offset = id.aligned_offset();
-        if id.is_read_only() && offset != REG_MOTOR_SELECT {
-            let width = id.expected_size();
+
+    sync_read_only_registers_chunked(
+        |id| {
             let res = if (id as u8) <= 0x6C {
                 SharedServoState(dc_motors[sel]).read_reg(id)
             } else {
                 SharedServoState(dc_motors[0]).read_reg(id)
             };
-            if let Ok(val) = res {
-                let mut buf = [0u8; 16];
-                if let Ok(n) = val.to_bytes(&mut buf) {
-                    let len = width.min(n);
-                    with_i2c2_map(|target| {
-                        if !target.match_pending::<embassy_stm32::peripherals::I2C2>() {
-                            let _ = target.server_mut().map_mut().set(offset, &buf[..len]);
-                        }
-                    });
+            let val = res.ok()?;
+            let mut buf = [0u8; 16];
+            let n = val.to_bytes(&mut buf).ok()?;
+            Some((buf, n))
+        },
+        |offset, bytes| {
+            with_i2c2_map(|target| {
+                if !target.match_pending::<embassy_stm32::peripherals::I2C2>() {
+                    let _ = target.server_mut().map_mut().set(offset, bytes);
                 }
-            }
-        }
-    }
+            });
+        },
+    );
 }
 
 /// Fill `multibus_map` in place (typically a static placement). The
@@ -984,74 +866,31 @@ pub fn build_multibus_map_into(
         i2c_proxy_data_hook,
     );
     SHARED_SENSOR_LUTS.lock(|s| {
-        let st = s.borrow();
-        let lut0 = &st.luts[0];
-        let _ = multibus_map.set(barefoc_multibus::profile::REG_SENSOR_LUT_CTRL, &[0]);
-        let _ = multibus_map.set(
-            barefoc_multibus::profile::REG_SENSOR_LUT_FLAGS,
-            &[lut0.flags_byte()],
-        );
-        let _ = multibus_map.set(barefoc_multibus::profile::REG_SENSOR_LUT_LEN, &[lut0.len]);
-        let _ = multibus_map.set(
-            barefoc_multibus::profile::REG_SENSOR_LUT_INDEX,
-            &[st.staged_index],
-        );
-        let _ = multibus_map.set(
-            barefoc_multibus::profile::REG_SENSOR_LUT_RAW,
-            &st.staged_raw.to_le_bytes(),
-        );
-        let _ = multibus_map.set(
-            barefoc_multibus::profile::REG_SENSOR_LUT_MECH,
-            &st.staged_mech.to_le_bytes(),
-        );
-        let _ = multibus_map.set(
-            barefoc_multibus::profile::REG_RAW_ANGLE,
-            &st.raw_angles[0].to_le_bytes(),
-        );
+        SHARED_CONTROL_TABLE.lock(|ct| {
+            barefoc_multibus::hooks::seed_extended_profile_registers(
+                multibus_map,
+                &s.borrow(),
+                &ct.borrow(),
+            );
+        });
     });
-    SHARED_CONTROL_TABLE.lock(|ct| {
-        let table = ct.borrow();
-        for i in 0..4usize {
-            let ot = OFF_T0 + (i as u16) * 4;
-            let oa = OFF_A0 + (i as u16) * 4;
-            let _ = multibus_map.set_write_hook(ot, sensor_slot_config_hook);
-            let _ = multibus_map.set_write_hook(oa, sensor_slot_config_hook);
-            let _ = multibus_map.set(ot, &[table.read_u8(REG_SENSOR0_TYPE + i * 0x20)]);
-            let _ = multibus_map.set(oa, &[table.read_u8(REG_SENSOR0_BUS_ADDR + i)]);
-        }
-        let planes = [
-            table.sensor_angle_plane(0),
-            table.sensor_angle_plane(1),
-            table.sensor_angle_plane(2),
-            table.sensor_angle_plane(3),
-        ];
-        let _ = multibus_map.set(barefoc_multibus::profile::REG_SENSOR_ANGLE_PLANES, &planes);
-        let _ = multibus_map.set_write_hook(
-            barefoc_multibus::profile::REG_SENSOR_ANGLE_PLANES,
-            sensor_angle_planes_hook,
-        );
-        // Seed and hook human-readable board/node and joint names (mirrors `REG_BOARD_NAME` / `REG_JOINT0..3_NAME`).
-        let mut bname_buf = [0u8; 16];
-        let bname = table.board_name();
-        let bn_len = bname.len().min(15);
-        bname_buf[..bn_len].copy_from_slice(&bname.as_bytes()[..bn_len]);
-        let _ = multibus_map.set(barefoc_multibus::profile::REG_BOARD_NAME, &bname_buf);
-        let _ = multibus_map.set_write_hook(barefoc_multibus::profile::REG_BOARD_NAME, name_write_hook);
-        let j_offs = [
-            barefoc_multibus::profile::REG_JOINT0_NAME,
-            barefoc_multibus::profile::REG_JOINT1_NAME,
-            barefoc_multibus::profile::REG_JOINT2_NAME,
-            barefoc_multibus::profile::REG_JOINT3_NAME,
-        ];
-        for (j_idx, &j_off) in j_offs.iter().enumerate() {
-            let mut jbuf = [0u8; 12];
-            let jname = table.joint_name(j_idx);
-            let jn_len = jname.len().min(11);
-            jbuf[..jn_len].copy_from_slice(&jname.as_bytes()[..jn_len]);
-            let _ = multibus_map.set(j_off, &jbuf);
-            let _ = multibus_map.set_write_hook(j_off, name_write_hook);
-        }
-    });
+    for i in 0..4usize {
+        let _ = multibus_map.set_write_hook(OFF_T0 + (i as u16) * 4, sensor_slot_config_hook);
+        let _ = multibus_map.set_write_hook(OFF_A0 + (i as u16) * 4, sensor_slot_config_hook);
+    }
+    let _ = multibus_map.set_write_hook(
+        barefoc_multibus::profile::REG_SENSOR_ANGLE_PLANES,
+        sensor_angle_planes_hook,
+    );
+    let _ = multibus_map.set_write_hook(barefoc_multibus::profile::REG_BOARD_NAME, name_write_hook);
+    for &j_off in &[
+        barefoc_multibus::profile::REG_JOINT0_NAME,
+        barefoc_multibus::profile::REG_JOINT1_NAME,
+        barefoc_multibus::profile::REG_JOINT2_NAME,
+        barefoc_multibus::profile::REG_JOINT3_NAME,
+    ] {
+        let _ = multibus_map.set_write_hook(j_off, name_write_hook);
+    }
 }
 
 /// By-value wrapper kept for the I3C target path (`init_i3c_target`).

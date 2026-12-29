@@ -732,9 +732,8 @@ mod dc_only {
         let mut last_mcu_temp: f32 = 25.0;
         let mut last_currents_a: [f32; N_MOTORS] = [0.0; N_MOTORS];
         let mut mag_xyz: [[f32; 4]; N_MOTORS] = [[0.0; 4]; N_MOTORS];
-        let mut last_2dof_angles: [f32; 2] = [0.0; 2];
-        let mut last_2dof_vel: [f32; 2] = [0.0; 2];
-        let mut last_2dof_ts_us: Option<u32> = None;
+        let mut two_dof_tracker =
+            barefoc_core::common::sensor_recovery::TwoDofVelocityTracker::new();
         #[cfg(kinematics_2dof)]
         let mut unwrap_2dof = Unwrap2D::new();
 
@@ -1016,15 +1015,18 @@ mod dc_only {
                 let _ = i2c1_bus.recover_bus();
                 let table = SHARED_CONTROL_TABLE.lock(|ct| *ct.borrow());
                 for i in 0..N_MOTORS {
-                    let old_slot = last_sensor_map[i.min(3)] as usize;
-                    let new_slot = cur_sensor_map[i.min(3)] as usize;
-                    let slot_changed = old_slot != new_slot;
-                    let slot_cfg_changed = new_slot < 4
-                        && (cur_sensor_types[new_slot] != last_sensor_types[new_slot]
-                            || cur_sensor_addrs[new_slot] != last_sensor_addrs[new_slot]);
-                    if !slot_changed && !slot_cfg_changed {
+                    if !barefoc_core::sensors::discovery::motor_needs_sensor_rebind(
+                        i,
+                        &last_sensor_map,
+                        &cur_sensor_map,
+                        &last_sensor_types,
+                        &cur_sensor_types,
+                        &last_sensor_addrs,
+                        &cur_sensor_addrs,
+                    ) {
                         continue;
                     }
+                    let new_slot = cur_sensor_map[i.min(3)] as usize;
                     let new_sensor = if new_slot < N_SENSORS {
                         #[cfg(not(has_sensor_dma))]
                         {
@@ -1473,8 +1475,12 @@ mod dc_only {
                         // staggered by slot index: persistent read errors, or an
                         // exact-zero field (brownout config loss / standby:
                         // reads succeed, conversions stopped).
-                        let fault = sensor.consecutive_errors() >= 3 || mag_xyz[i][3] == 0.0;
-                        if fault && ((loop_count.wrapping_add((i as u32) * 32)) & 0x3FF == 0) {
+                        if barefoc_core::common::sensor_recovery::should_recover_sensor_slot(
+                            sensor.consecutive_errors(),
+                            mag_xyz[i][3],
+                            loop_count,
+                            i,
+                        ) {
                             let _ = i2c1_bus.recover_bus();
                             // Rewrite cached TMAG configuration: a brownout
                             // POR resets device registers while the driver
@@ -1633,17 +1639,7 @@ mod dc_only {
                                     #[cfg(not(kinematics_2dof))]
                                     let unwrapped = angles;
                                     let now_us = CLOCK.now_us();
-                                    if let Some(prev_us) = last_2dof_ts_us {
-                                        let dt = now_us.wrapping_sub(prev_us) as f32 * 1e-6;
-                                        if dt > 1e-4 && dt < 0.5 {
-                                            last_2dof_vel = [
-                                                (unwrapped[0] - last_2dof_angles[0]) / dt,
-                                                (unwrapped[1] - last_2dof_angles[1]) / dt,
-                                            ];
-                                        }
-                                    }
-                                    last_2dof_ts_us = Some(now_us);
-                                    last_2dof_angles = unwrapped;
+                                    two_dof_tracker.update(unwrapped, now_us);
                                 }
                             }
                         }
@@ -1681,7 +1677,12 @@ mod dc_only {
                         assembly.set_joint_target(ia, clamped[0]);
                         assembly.set_joint_target(ib, clamped[1]);
                     }
-                    assembly.set_2dof_joint_angles(ia, ib, last_2dof_angles, last_2dof_vel);
+                    assembly.set_2dof_joint_angles(
+                        ia,
+                        ib,
+                        two_dof_tracker.angles,
+                        two_dof_tracker.velocities,
+                    );
                 }
             }
 
@@ -1691,7 +1692,7 @@ mod dc_only {
                 calib2d_handled = true;
                 if let Some((ia, ib)) = calib2d_pair {
                     let cur_j = if calib2d_use_joint_sensor {
-                        last_2dof_angles
+                        two_dof_tracker.angles
                     } else {
                         diff_tx.forward(&[motors[ia].shaft_angle(), motors[ib].shaft_angle()])
                     };
@@ -1779,8 +1780,8 @@ mod dc_only {
                                 SAVE_CONFIG_REQUESTED.store(true, Ordering::Relaxed);
                             }
                             if res.boundary.fits_within_pi() {
-                                last_2dof_angles = unwrap_2dof
-                                    .update_anchored(last_2dof_angles, res.boundary.center);
+                                two_dof_tracker.angles = unwrap_2dof
+                                    .update_anchored(two_dof_tracker.angles, res.boundary.center);
                             }
                             calib2d_pair = None;
                             calib2d_use_joint_sensor = false;
@@ -2222,8 +2223,8 @@ mod dc_only {
                     dc.motors[i].mag_z = mag_xyz[i][2];
                     dc.motors[i].mag_norm = mag_xyz[i][3];
                     if coupling_mask != 0 && i < 2 {
-                        dc.joint_angles[i] = last_2dof_angles[i];
-                        dc.joint_velocities[i] = last_2dof_vel[i];
+                        dc.joint_angles[i] = two_dof_tracker.angles[i];
+                        dc.joint_velocities[i] = two_dof_tracker.velocities[i];
                     } else {
                         dc.joint_angles[i] = assembly.joint_angle(i);
                         dc.joint_velocities[i] = assembly.joint_velocity(i);

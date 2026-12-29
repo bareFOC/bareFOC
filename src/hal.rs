@@ -7,8 +7,6 @@ use bareboot_helper::BootloaderHandoff;
 use barefoc_core::traits::Watchdog;
 #[cfg(mcu_stm32h503cb)]
 use barefoc_multibus::MultiBusTarget;
-use embedded_hal::digital::OutputPin;
-use embedded_hal::spi::{Operation, SpiBus, SpiDevice};
 
 #[cfg(mcu_stm32g431cb)]
 use panic_halt as _;
@@ -156,66 +154,32 @@ impl barefoc_core::common::time::Clock for EmbassyClock {
     }
 }
 
-pub struct ExclusiveSpiDevice<BUS, CS> {
-    bus: BUS,
-    cs: CS,
-}
+/// Re-export [`barefoc_core::sensors::SharedI2cDevice`] for sync callers, and
+/// wrap `RefCell<BUS>` locally on DMA builds so we can implement
+/// `embedded_hal_async::i2c::I2c` without orphan-rule violations.
+#[cfg(not(has_sensor_dma))]
+pub use barefoc_core::sensors::SharedI2cDevice;
 
-impl<BUS: SpiBus, CS: OutputPin> ExclusiveSpiDevice<BUS, CS> {
-    pub fn new(bus: BUS, mut cs: CS) -> Self {
-        let _ = cs.set_high();
-        Self { bus, cs }
-    }
-}
-
-impl<BUS: SpiBus, CS: OutputPin> embedded_hal::spi::ErrorType for ExclusiveSpiDevice<BUS, CS> {
-    type Error = BUS::Error;
-}
-
-impl<BUS: SpiBus, CS: OutputPin> SpiDevice for ExclusiveSpiDevice<BUS, CS> {
-    fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
-        let sys_clk = crate::bsp::SYSTEM_CLOCK_HZ;
-        let _ = self.cs.set_low();
-        cortex_m::asm::delay(sys_clk / 1_000_000); // ~1 us CS setup
-
-        let res = (|| {
-            for op in operations {
-                match op {
-                    Operation::Read(buf) => self.bus.read(buf)?,
-                    Operation::Write(buf) => self.bus.write(buf)?,
-                    Operation::Transfer(r, w) => self.bus.transfer(r, w)?,
-                    Operation::TransferInPlace(buf) => self.bus.transfer_in_place(buf)?,
-                    Operation::DelayNs(ns) => {
-                        let cycles = (*ns as u64 * sys_clk as u64 / 1_000_000_000) as u32;
-                        cortex_m::asm::delay(cycles.max(1));
-                    }
-                }
-            }
-            Ok(())
-        })();
-
-        cortex_m::asm::delay(sys_clk / 1_000_000); // ~1 us CS hold
-        let _ = self.cs.set_high();
-        cortex_m::asm::delay(sys_clk / 1_000_000); // ~1 us bus release
-        res
-    }
-}
-
-/// Shared I2C device wrapper borrowing a `RefCell<BUS>` for multi-sensor I2C buses.
+#[cfg(has_sensor_dma)]
 pub struct SharedI2cDevice<'a, BUS> {
     bus: &'a core::cell::RefCell<BUS>,
 }
 
+#[cfg(has_sensor_dma)]
 impl<'a, BUS> SharedI2cDevice<'a, BUS> {
     pub fn new(bus: &'a core::cell::RefCell<BUS>) -> Self {
         Self { bus }
     }
 }
 
-impl<'a, BUS: embedded_hal::i2c::ErrorType> embedded_hal::i2c::ErrorType for SharedI2cDevice<'a, BUS> {
+#[cfg(has_sensor_dma)]
+impl<'a, BUS: embedded_hal::i2c::ErrorType> embedded_hal::i2c::ErrorType
+    for SharedI2cDevice<'a, BUS>
+{
     type Error = BUS::Error;
 }
 
+#[cfg(has_sensor_dma)]
 impl<'a, BUS: embedded_hal::i2c::I2c> embedded_hal::i2c::I2c for SharedI2cDevice<'a, BUS> {
     fn transaction(
         &mut self,
@@ -226,9 +190,6 @@ impl<'a, BUS: embedded_hal::i2c::I2c> embedded_hal::i2c::I2c for SharedI2cDevice
     }
 }
 
-/// Async counterpart used by the DMA sensor path (`has_sensor_dma`). The bus
-/// is a `RefCell`, so this is only sound on a single-threaded executor where
-/// the awaited transaction is the only borrower.
 #[cfg(has_sensor_dma)]
 impl<'a, BUS: embedded_hal_async::i2c::I2c> embedded_hal_async::i2c::I2c
     for SharedI2cDevice<'a, BUS>

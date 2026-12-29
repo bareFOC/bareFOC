@@ -248,119 +248,41 @@ macro_rules! assemble_motor_channels {
                     if let Ok(line) = core::str::from_utf8(&cmd_buf[..pos]) {
                         let t = line.trim();
                         if let Some(parsed) = barefoc_commander::sensorless::parse_sensorless_cmd(t) {
-                            use barefoc_commander::sensorless::SensorlessCmd;
-                            let (b0, arg) = match parsed {
-                                SensorlessCmd::Stop => {
-                                    armed = false;
+                            use barefoc_commander::sensorless::{
+                                apply_sensorless_cmd, SensorlessCmdAction, SensorlessRunnerParams,
+                            };
+                            let mut params = SensorlessRunnerParams {
+                                armed,
+                                voltage_limit,
+                                supply_voltage,
+                                dir_sign,
+                                dir_sign_auto,
+                                enc_zero_el,
+                            };
+                            let action = apply_sensorless_cmd(parsed, &mut sensorless, &mut params);
+                            armed = params.armed;
+                            voltage_limit = params.voltage_limit;
+                            supply_voltage = params.supply_voltage;
+                            dir_sign = params.dir_sign;
+                            dir_sign_auto = params.dir_sign_auto;
+                            enc_zero_el = params.enc_zero_el;
+                            driver.params_mut().voltage_limit = voltage_limit;
+                            driver.params_mut().voltage_power_supply = supply_voltage;
+                            let (b0, arg) = match action {
+                                SensorlessCmdAction::Disarm => {
                                     driver.disable();
                                     rprintln!("[CMD] disarmed");
                                     (0, "")
                                 }
-                                SensorlessCmd::SetIq(v) => {
-                                    sensorless.iq_if_amps = v.clamp(0.0, 3.5);
-                                    rprintln!("[CMD] iq_if={}mA", (sensorless.iq_if_amps * 1000.0) as i32);
+                                SensorlessCmdAction::DirAuto => {
+                                    rprintln!("[CMD] dir=auto (encoder diagnostic)");
                                     (0, "")
                                 }
-                                SensorlessCmd::SetId(v) => {
-                                    sensorless.id_if_amps = v.clamp(0.0, 2.5);
-                                    rprintln!("[CMD] id_if={}mA", (sensorless.id_if_amps * 1000.0) as i32);
+                                SensorlessCmdAction::Applied { label, value } => {
+                                    rprintln!("[CMD] {}={}", label, value);
                                     (0, "")
                                 }
-                                SensorlessCmd::SetAccel(v) => {
-                                    sensorless.ramp_accel_elec_rad_s2 = v.clamp(0.5, 500.0);
-                                    rprintln!("[CMD] accel={}rad/s2", sensorless.ramp_accel_elec_rad_s2 as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetVoltageLimit(v) => {
-                                    voltage_limit = v.clamp(0.2, 12.0);
-                                    driver.params_mut().voltage_limit = voltage_limit;
-                                    rprintln!("[CMD] vlim={}mV", (voltage_limit * 1000.0) as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetVbus(v) => {
-                                    supply_voltage = v.clamp(3.0, 24.0);
-                                    driver.params_mut().voltage_power_supply = supply_voltage;
-                                    rprintln!("[CMD] vbus={}mV", (supply_voltage * 1000.0) as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetResistance(v) => {
-                                    sensorless.ortega.set_r_eff(v);
-                                    rprintln!("[CMD] r_eff={}mOhm", (sensorless.ortega.config().r_eff_ohm * 1000.0) as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetGamma(v) => {
-                                    sensorless.ortega.config.gamma = v;
-                                    rprintln!("[CMD] gamma={}", sensorless.ortega.config().gamma as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetMinLock(v) => {
-                                    sensorless.ortega.config.min_lock_elec_vel_rad_s = v.max(0.0);
-                                    rprintln!("[CMD] min_lock={}rad/s", sensorless.ortega.config().min_lock_elec_vel_rad_s as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetPllKp(v) => {
-                                    sensorless.ortega.config.pll_kp = v;
-                                    rprintln!("[CMD] pll_kp={}", sensorless.ortega.config().pll_kp as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetPllKi(v) => {
-                                    sensorless.ortega.config.pll_ki = v;
-                                    rprintln!("[CMD] pll_ki={}", sensorless.ortega.config().pll_ki as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetLqMicroH(v) => {
-                                    sensorless.ortega.config.l_q_h = (v * 1.0e-6).max(0.0);
-                                    rprintln!("[CMD] l_q={}uH", (sensorless.ortega.config.l_q_h * 1.0e6) as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetFluxLinkageMilliWb(v) => {
-                                    sensorless.ortega.config.lambda_m_wb = (v * 1.0e-3).max(1.0e-6);
-                                    rprintln!("[CMD] lambda_m={}uWb", (sensorless.ortega.config.lambda_m_wb * 1.0e6) as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetDirectionSign(v) => {
-                                    if v == 0.0 {
-                                        dir_sign_auto = true;
-                                        rprintln!("[CMD] dir=auto (encoder diagnostic)");
-                                    } else {
-                                        dir_sign_auto = false;
-                                        sensorless.set_direction_sign(v);
-                                        dir_sign = sensorless.direction_sign;
-                                        rprintln!("[CMD] dir_sign={}", dir_sign as i32);
-                                    }
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetBemfCrosscheck(en) => {
-                                    sensorless.ortega.config.bemf_crosscheck_enabled = en;
-                                    rprintln!("[CMD] bemf_crosscheck={}", en as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetBemfPllGain(v) => {
-                                    sensorless.ortega.config.bemf_pll_gain = v.max(0.0);
-                                    rprintln!("[CMD] bemf_pll_gain={}", sensorless.ortega.config.bemf_pll_gain as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetBemfSvpwm(en) => {
-                                    sensorless.ortega.config.bemf_svpwm_enabled = en;
-                                    rprintln!("[CMD] bemf_svpwm_feed={}", en as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetBemfVelFusionGain(v) => {
-                                    sensorless.ortega.config.bemf_vel_fusion_gain = v.max(0.0);
-                                    rprintln!("[CMD] bemf_vel_fusion_gain={}", sensorless.ortega.config.bemf_vel_fusion_gain as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetDeadTimeV(v) => {
-                                    sensorless.ortega.config.v_dead_v = v.clamp(0.0, 1.0);
-                                    rprintln!("[CMD] v_dead={}mV", (sensorless.ortega.config.v_dead_v * 1000.0) as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::SetEncZeroDeg(v) => {
-                                    enc_zero_el = barefoc_core::math::normalize_angle(v.to_radians());
-                                    rprintln!("[CMD] enc_zero_el={}", enc_zero_el.to_degrees() as i32);
-                                    (0, "")
-                                }
-                                SensorlessCmd::Other { code, arg } => (code, arg),
+                                SensorlessCmdAction::Other { code, arg } => (code, arg),
                             };
                             match b0 {
                                 0 => {}
@@ -1809,7 +1731,8 @@ macro_rules! assemble_motor_channels {
                 spi_cfg,
             );
             let drv_cs = Output::new(slot.cs, Level::High, Speed::High);
-            let drv_spi_dev = $crate::hal::ExclusiveSpiDevice::new(spi3, drv_cs);
+            let drv_spi_dev =
+                barefoc_core::sensors::ExclusiveSpiDevice::new(spi3, drv_cs, embassy_time::Delay);
             let drv8316 = Drv8316S::new(drv_spi_dev)
                 .with_pwm_mode(Drv8316PwmMode::Pwm6)
                 .with_csa_gain(Drv8316CsaGain::Gain0V15)
@@ -1830,7 +1753,8 @@ macro_rules! assemble_motor_channels {
             enc_cfg.mode = MODE_1;
             let spi1 = Spi::new_blocking(sens.bus, sens.sck, sens.mosi, sens.miso, enc_cfg);
             let enc_cs = Output::new(sens.cs, Level::High, Speed::High);
-            let enc_spi_dev = $crate::hal::ExclusiveSpiDevice::new(spi1, enc_cs);
+            let enc_spi_dev =
+                barefoc_core::sensors::ExclusiveSpiDevice::new(spi1, enc_cs, embassy_time::Delay);
             let encoder = $crate::runners::sensor::UniversalSensor::<
                 $crate::runners::sensor::NoI2c,
                 _,

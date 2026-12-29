@@ -1,8 +1,7 @@
 use core::sync::atomic::Ordering;
 
 use barefoc_core::control_table::{
-    CMD_SAVE_CONFIG, CMD_SCAN_SENSORS, REG_SCAN_SENSOR0, REG_SCAN_SENSOR1, REG_SCAN_SENSOR2,
-    REG_SCAN_SENSOR3, REG_SCAN_SENSOR_COUNT, SCAN_SENSOR_RECORD_SIZE, SCAN_SENSOR_SLOTS,
+    CMD_SAVE_CONFIG, CMD_SCAN_SENSORS,
 };
 use barefoc_drivers::comms::RegisterBridge;
 use barefoc_multibus::profile::{
@@ -678,25 +677,8 @@ fn sync_telemetry_into_target_chunked() {
     });
 
     if scan_dirty {
-        let (count, records) = SHARED_CONTROL_TABLE.lock(|ct| {
-            let table = ct.borrow();
-            let count = table.read_u8(REG_SCAN_SENSOR_COUNT);
-            let mut recs = [[0u8; 4]; SCAN_SENSOR_SLOTS];
-            for (slot, &off) in [
-                REG_SCAN_SENSOR0,
-                REG_SCAN_SENSOR1,
-                REG_SCAN_SENSOR2,
-                REG_SCAN_SENSOR3,
-            ]
-            .iter()
-            .enumerate()
-            {
-                for b in 0..SCAN_SENSOR_RECORD_SIZE {
-                    recs[slot][b] = table.read_u8(off + b);
-                }
-            }
-            (count, recs)
-        });
+        let (count, records) = SHARED_CONTROL_TABLE
+            .lock(|ct| barefoc_multibus::hooks::extract_scan_records(&ct.borrow()));
         with_i2c2_map(|target| sync_scan_results(target.server_mut().map_mut(), count, &records));
     }
 
@@ -725,7 +707,11 @@ fn sync_telemetry_into_target_chunked() {
                 st.raw_angles[sel.min(3)],
             )
         });
-    let staged = if (lut_dirty || handler_rw_dirty) && !write_pending {
+    let staged = if barefoc_multibus::hooks::should_sync_lut_staged(
+        lut_dirty,
+        handler_rw_dirty,
+        write_pending,
+    ) {
         Some((lut_idx, lut_raw, lut_mech))
     } else {
         None
@@ -742,15 +728,11 @@ fn sync_telemetry_into_target_chunked() {
 
     sync_read_only_registers_chunked(
         |id| {
-            let res = if (id as u8) <= 0x6C {
-                SharedServoState(dc_motors[sel]).read_reg(id)
-            } else {
-                SharedServoState(dc_motors[0]).read_reg(id)
-            };
-            let val = res.ok()?;
-            let mut buf = [0u8; 16];
-            let n = val.to_bytes(&mut buf).ok()?;
-            Some((buf, n))
+            barefoc_multibus::hooks::read_ro_register_bytes(
+                id,
+                &SharedServoState(dc_motors[sel]),
+                &SharedServoState(dc_motors[0]),
+            )
         },
         |offset, bytes| {
             with_i2c2_map(|target| {
@@ -788,8 +770,7 @@ pub fn build_multibus_map_into(
     });
     let mut slot_masks = if crate::bsp::SENSOR_SLOTS.is_empty() {
         SHARED_CONTROL_TABLE.lock(|ct| {
-            let table = ct.borrow();
-            core::array::from_fn(|i| table.sensor_supported_mask(i))
+            barefoc_multibus::hooks::seed_slot_supported_masks_from_table(&ct.borrow())
         })
     } else {
         [barefoc_core::control_table::SENSOR_MASK_LOCKED_BIT; 4]

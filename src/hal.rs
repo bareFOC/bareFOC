@@ -154,51 +154,6 @@ impl barefoc_core::common::time::Clock for EmbassyClock {
     }
 }
 
-/// Re-export [`barefoc_core::sensors::SharedI2cDevice`] for sync callers, and
-/// wrap `RefCell<BUS>` locally on DMA builds so we can implement
-/// `embedded_hal_async::i2c::I2c` without orphan-rule violations.
-#[cfg(not(has_sensor_dma))]
+/// Re-export [`barefoc_core::sensors::SharedI2cDevice`] (with `embedded-hal`
+/// and `embedded-hal-async` impls enabled via `barefoc-core/async`).
 pub use barefoc_core::sensors::SharedI2cDevice;
-
-#[cfg(has_sensor_dma)]
-pub struct SharedI2cDevice<'a, BUS> {
-    bus: &'a core::cell::RefCell<BUS>,
-}
-
-#[cfg(has_sensor_dma)]
-impl<'a, BUS> SharedI2cDevice<'a, BUS> {
-    pub fn new(bus: &'a core::cell::RefCell<BUS>) -> Self {
-        Self { bus }
-    }
-}
-
-#[cfg(has_sensor_dma)]
-impl<'a, BUS: embedded_hal::i2c::ErrorType> embedded_hal::i2c::ErrorType
-    for SharedI2cDevice<'a, BUS>
-{
-    type Error = BUS::Error;
-}
-
-#[cfg(has_sensor_dma)]
-impl<'a, BUS: embedded_hal::i2c::I2c> embedded_hal::i2c::I2c for SharedI2cDevice<'a, BUS> {
-    fn transaction(
-        &mut self,
-        address: u8,
-        operations: &mut [embedded_hal::i2c::Operation<'_>],
-    ) -> Result<(), Self::Error> {
-        self.bus.borrow_mut().transaction(address, operations)
-    }
-}
-
-#[cfg(has_sensor_dma)]
-impl<'a, BUS: embedded_hal_async::i2c::I2c> embedded_hal_async::i2c::I2c
-    for SharedI2cDevice<'a, BUS>
-{
-    async fn transaction(
-        &mut self,
-        address: u8,
-        operations: &mut [embedded_hal::i2c::Operation<'_>],
-    ) -> Result<(), Self::Error> {
-        self.bus.borrow_mut().transaction(address, operations).await
-    }
-}

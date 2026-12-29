@@ -161,7 +161,6 @@ impl Stm32AdcPin {
 #[cfg(has_dc)]
 impl AdcPin for Stm32AdcPin {
     fn read(&mut self) -> u16 {
-        let mut sum: u32 = 0;
         const SAMPLES: u32 = 8;
         GLOBAL_ADC.lock(|cell| {
             // Non-panicking borrow: a contention/corruption here must never
@@ -170,32 +169,31 @@ impl AdcPin for Stm32AdcPin {
             // loop). Degrade to a zero reading instead.
             if let Ok(mut cell) = cell.try_borrow_mut() {
                 if let Some(ref mut adc) = *cell {
-                    for _ in 0..SAMPLES {
-                        sum += self.pin.read_blocking(adc, self.sample_time) as u32;
-                    }
+                    return barefoc_stm32::temperature::average_adc_samples(SAMPLES, || {
+                        self.pin.read_blocking(adc, self.sample_time)
+                    });
                 }
             }
-        });
-        (sum / SAMPLES) as u16
+            0
+        })
     }
 }
 
 #[cfg(has_dc)]
 pub fn read_internal_temperature() -> f32 {
-    let mut sum: u32 = 0;
     const SAMPLES: u32 = 4;
     GLOBAL_ADC.lock(|cell| {
         if let Ok(mut cell) = cell.try_borrow_mut() {
             if let Some(ref mut adc) = *cell {
                 let mut temp_ch = adc.enable_temperature();
-                for _ in 0..SAMPLES {
-                    sum += adc.blocking_read(&mut temp_ch, SampleTime::Cycles65) as u32;
-                }
+                return barefoc_stm32::temperature::read_nominal_stm32_temp_c_averaged(
+                    SAMPLES,
+                    || adc.blocking_read(&mut temp_ch, SampleTime::Cycles65),
+                );
             }
         }
-    });
-    let avg = (sum / SAMPLES) as f32;
-    barefoc_stm32::temperature::nominal_stm32_temp_c(avg)
+        barefoc_stm32::temperature::nominal_stm32_temp_c(0.0)
+    })
 }
 
 // ---------------------------------------------------------------------------

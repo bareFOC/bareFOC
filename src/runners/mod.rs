@@ -7,7 +7,7 @@
 
 #[cfg(any(all(has_foc, mcu_stm32h503cb), all(has_dc, not(has_foc))))]
 pub mod board;
-#[cfg(any(all(has_foc, mcu_stm32h503cb), all(has_dc, not(has_foc))))]
+#[cfg(all(feature = "commander", any(all(has_foc, mcu_stm32h503cb), all(has_dc, not(has_foc)))))]
 pub mod commands;
 #[cfg(any(all(has_foc, mcu_stm32h503cb), all(has_dc, not(has_foc))))]
 pub mod comms;

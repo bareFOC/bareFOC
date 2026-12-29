@@ -126,6 +126,7 @@ dependencies = [
  "bare-commons",
  "barefoc-registers",
  "embedded-hal 1.0.0",
+ "embedded-hal-async",
  "embedded-io 0.6.1",
  "libm",
  "nb 1.1.0",

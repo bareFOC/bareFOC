@@ -237,6 +237,32 @@ mod dc_only {
         mode
     }
 
+    #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
+    fn abort_2dof_pair(
+        motors: &mut [DCMotorType; N_MOTORS],
+        motor_states: &mut [barefoc_core::kinematics::SharedServoState; N_MOTORS],
+        ia: usize,
+        ib: usize,
+        saved: [DcCalibSavedMode; 2],
+    ) {
+        restore_probe_and_publish(&mut motors[ia], saved[0], motor_states[ia].current_limit, ia);
+        restore_probe_and_publish(&mut motors[ib], saved[1], motor_states[ib].current_limit, ib);
+        SHARED_DC.lock(|dc| {
+            let mut dc = dc.borrow_mut();
+            dc.calib_2d_progress = 0;
+            dc.motors[ia].enabled = false;
+            dc.motors[ib].enabled = false;
+            dc.motors[ia].calib_cmd = 0;
+            dc.motors[ib].calib_cmd = 0;
+        });
+        motor_states[ia].enabled = false;
+        motor_states[ib].enabled = false;
+        motor_states[ia].controller_mode = saved[0].controller_mode;
+        motor_states[ib].controller_mode = saved[1].controller_mode;
+        motor_states[ia].calib_cmd = 0;
+        motor_states[ib].calib_cmd = 0;
+    }
+
     #[cfg(kinematics_2dof)]
     fn clear_all_calib_cmds() {
         SHARED_DC.lock(|dc| {
@@ -1234,32 +1260,7 @@ mod dc_only {
                                 CalibCommand::Reset
                             });
                             if let Some((ia, ib)) = calib2d_pair.take() {
-                                restore_probe_and_publish(
-                                    &mut motors[ia],
-                                    calib2d_saved_mode[0],
-                                    motor_states[ia].current_limit,
-                                    ia,
-                                );
-                                restore_probe_and_publish(
-                                    &mut motors[ib],
-                                    calib2d_saved_mode[1],
-                                    motor_states[ib].current_limit,
-                                    ib,
-                                );
-                                SHARED_DC.lock(|dc| {
-                                    let mut dc = dc.borrow_mut();
-                                    dc.calib_2d_progress = 0;
-                                    dc.motors[ia].enabled = false;
-                                    dc.motors[ib].enabled = false;
-                                    dc.motors[ia].calib_cmd = 0;
-                                    dc.motors[ib].calib_cmd = 0;
-                                });
-                                motor_states[ia].enabled = false;
-                                motor_states[ib].enabled = false;
-                                motor_states[ia].controller_mode =
-                                    calib2d_saved_mode[0].controller_mode;
-                                motor_states[ib].controller_mode =
-                                    calib2d_saved_mode[1].controller_mode;
+                                abort_2dof_pair(motors, &mut motor_states, ia, ib, calib2d_saved_mode);
                             }
                             clear_all_calib_cmds();
                             motor_states[i].calib_cmd = 0;
@@ -1358,34 +1359,7 @@ mod dc_only {
                 {
                     let _ = calib2d.handle_command(CalibCommand::Abort);
                     if let Some((ia, ib)) = calib2d_pair.take() {
-                        restore_probe_and_publish(
-                            &mut motors[ia],
-                            calib2d_saved_mode[0],
-                            motor_states[ia].current_limit,
-                            ia,
-                        );
-                        restore_probe_and_publish(
-                            &mut motors[ib],
-                            calib2d_saved_mode[1],
-                            motor_states[ib].current_limit,
-                            ib,
-                        );
-                        SHARED_DC.lock(|dc| {
-                            let mut dc = dc.borrow_mut();
-                            dc.calib_2d_progress = 0;
-                            dc.motors[ia].enabled = false;
-                            dc.motors[ib].enabled = false;
-                            dc.motors[ia].calib_cmd = 0;
-                            dc.motors[ib].calib_cmd = 0;
-                        });
-                        motor_states[ia].enabled = false;
-                        motor_states[ib].enabled = false;
-                        motor_states[ia].controller_mode =
-                            calib2d_saved_mode[0].controller_mode;
-                        motor_states[ib].controller_mode =
-                            calib2d_saved_mode[1].controller_mode;
-                        motor_states[ia].calib_cmd = 0;
-                        motor_states[ib].calib_cmd = 0;
+                        abort_2dof_pair(motors, &mut motor_states, ia, ib, calib2d_saved_mode);
                     }
                     RW_SYNC_NEEDED.store(true, Ordering::Release);
                     rprintln!("2D calibration aborted by disable");

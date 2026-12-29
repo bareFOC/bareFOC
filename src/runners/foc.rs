@@ -301,18 +301,14 @@ mod dc_only {
         // A Tier 1 (BareBoot handoff) address is adopted now and persisted below so
         // cold boots and brownouts answer at the same NVM static address without
         // waiting for dynamic address assignment.
-        let mut persist_node_id = false;
-        let active_node_id = if mailbox_valid && barefoc_core::is_valid_node_id(dynamic_node_id) {
-            persist_node_id = boot_table.node_id() != dynamic_node_id;
-            boot_table.set_node_id(dynamic_node_id);
-            dynamic_node_id
-        } else if barefoc_core::is_valid_node_id(boot_table.node_id()) {
-            boot_table.node_id()
-        } else {
-            let uid_id = derive_uid_node_id(&stm32_uid);
-            boot_table.set_node_id(uid_id);
-            uid_id
-        };
+        let (active_node_id, persist_node_id) =
+            barefoc_core::motor::dc::commissioning::resolve_boot_node_id(
+                mailbox_valid,
+                dynamic_node_id,
+                boot_table.node_id(),
+                derive_uid_node_id(&stm32_uid),
+            );
+        boot_table.set_node_id(active_node_id);
         ACTIVE_NODE_ID.store(active_node_id, Ordering::Relaxed);
 
         let blank_corrupt_nvm = (boot_table.hardware_error_status() & error_flags::FLASH_CORRUPT)
@@ -661,7 +657,7 @@ mod dc_only {
             table.write_f32(REG_PRESENT_POSITION, ang0);
         });
 
-        let elapsed_ms = boot_start.elapsed().as_millis() as u32;
+        let _elapsed_ms = boot_start.elapsed().as_millis() as u32;
         rprintln!("Boot: {}m {}ms", N_MOTORS, elapsed_ms);
 
         // motors_arr already points into MOTORS_STORE (built in place above).
@@ -1432,41 +1428,28 @@ mod dc_only {
 
                 {
                     let cfg = supervisors[i].config_mut();
-                    cfg.min_position = s.min_position_limit;
-                    cfg.max_position = s.max_position_limit;
-                    cfg.velocity_limit = s.velocity_limit;
-                    cfg.voltage_limit = s.voltage_limit;
-                    cfg.i_peak_max = s.current_limit;
-                    cfg.i_cont = s.current_limit * 0.6;
-                    cfg.stall_timeout_ms = if calibrators[i].is_discovering_limits() {
-                        0
-                    } else {
-                        s.stall_timeout_ms
-                    };
                     #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
-                    if (calib2d.is_star_scan_active() || calib2d.is_perimeter_sweep_active())
+                    let is_2d_calib = (calib2d.is_star_scan_active()
+                        || calib2d.is_perimeter_sweep_active())
                         && calib2d_pair
                             .map(|(ia, ib)| i == ia || i == ib)
-                            .unwrap_or(false)
-                    {
-                        cfg.stall_timeout_ms = 0;
-                        cfg.max_enable_step_rad = 0.0;
-                    }
+                            .unwrap_or(false);
+                    #[cfg(not(all(kinematics_2dof, feature = "calib-2d")))]
+                    let is_2d_calib = false;
                     #[cfg(kinematics_2dof)]
-                    if coupling_mask != 0
+                    let is_coupled_pair = coupling_mask != 0
                         && resolve_2dof_pair(coupling_mask, None)
                             .map(|(ia, ib)| i == ia || i == ib)
-                            .unwrap_or(false)
-                    {
-                        // Coupled pair is driven in joint space by the
-                        // assembly; per-motor shaft targets are stale in
-                        // this mode, so enable-step/runaway/stall/angle-jump
-                        // guards would false-trip and disarm the pair.
-                        cfg.stall_timeout_ms = 0;
-                        cfg.runaway_timeout_ms = 0;
-                        cfg.max_enable_step_rad = 0.0;
-                        cfg.max_angle_jump_rad = 0.0;
-                    }
+                            .unwrap_or(false);
+                    #[cfg(not(kinematics_2dof))]
+                    let is_coupled_pair = false;
+                    barefoc_core::motor::dc::commissioning::apply_dc_safety_overrides(
+                        cfg,
+                        &s,
+                        calibrators[i].is_discovering_limits(),
+                        is_2d_calib,
+                        is_coupled_pair,
+                    );
                 }
 
                 if has_sensor {
@@ -2268,7 +2251,7 @@ mod dc_only {
                     }
                 }
 
-                let sel = SHARED_DC
+                let _sel = SHARED_DC
                     .lock(|s| s.borrow().selected_motor as usize)
                     .min(N_MOTORS - 1);
                 rprintln!(

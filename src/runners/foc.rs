@@ -113,39 +113,44 @@ mod dc_only {
     use core::cell::RefCell;
     use core::sync::atomic::Ordering;
 
+    #[cfg(feature = "commander")]
     use barefoc_commander::kinematics::CommanderNAxis;
     use barefoc_core::common::filter::LowPassFilter;
     use barefoc_core::common::time::Clock;
     #[cfg(kinematics_2dof)]
     use barefoc_core::control_table::{
         error_flags, ControlTable, ThermalReadings, CMD_REBOOT_BOOTLOADER, CMD_SAVE_CONFIG,
-        REG_CURRENT_LIMIT, REG_GOAL_POSITION, REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT,
-        REG_POS_P_GAIN,
+        REG_GOAL_POSITION, REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT,
         REG_PRESENT_BUS_VOLTAGE, REG_PRESENT_CURRENT, REG_PRESENT_POSITION,
         REG_PRESENT_TEMPERATURE, REG_PRESENT_VELOCITY, REG_REBOOT_CMD, REG_SAVE_CONFIG_CMD,
-        REG_VELOCITY_LIMIT, REG_VEL_D_GAIN, REG_VEL_I_GAIN, REG_VEL_P_GAIN, REG_VOLTAGE_LIMIT,
     };
     use barefoc_core::current_sense::current_mirror::CurrentMirrorSense;
-    #[cfg(kinematics_2dof)]
+    #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
     use barefoc_core::kinematics::calibration::{
-        Autonomous2DCalibrator, Calib2DConfig, CalibCommand, Unwrap2D,
+        Autonomous2DCalibrator, Calib2DConfig, CalibCommand,
     };
+    #[cfg(kinematics_2dof)]
+    use barefoc_core::kinematics::calibration::Unwrap2D;
     use barefoc_core::kinematics::calibration::{AutonomousCalibrator, CalibrationConfig};
     use barefoc_core::kinematics::{
         ActuatorAssembly, DynamicTransmission, KinematicsConfig, MotorControl,
     };
     #[cfg(kinematics_2dof)]
     use barefoc_core::kinematics::{BoundaryLut2D, CoupledDifferential, Transmission};
-    #[cfg(kinematics_2dof)]
+    #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
     use barefoc_core::motor::dc::commissioning::apply_calib2d_result;
+    #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
     use barefoc_core::motor::dc::commissioning::{
-        classify_dc_calib_command, enter_calibration_probe, plan_dc_calibration_probe,
-        restore_calibration_probe, step_supervisor, DcCalibCommandAction, DcCalibSavedMode,
-        DcFreedriveTravel, DcProbeLimits, DcSupervisorState,
+        classify_dc_calib_command, DcCalibCommandAction, DcFreedriveTravel,
+    };
+    use barefoc_core::motor::dc::commissioning::{
+        enter_calibration_probe, plan_dc_calibration_probe, restore_calibration_probe,
+        step_supervisor, DcCalibSavedMode, DcProbeLimits, DcSupervisorState,
     };
     use barefoc_core::motor::dc::{DCMotor, DummyCurrentSense, DummySensor};
     use barefoc_core::motor::enums::{MotionControlType, TorqueControlType};
     use barefoc_core::safety::{SafetyConfig, SafetyInput, SafetySupervisor};
+    use barefoc_core::sensors::lut::SensorLut1D;
     use barefoc_core::traits::adc::AdcPin;
     use barefoc_core::traits::current_sense::CurrentSense;
     use barefoc_core::traits::driver::DCDriver;
@@ -176,6 +181,7 @@ mod dc_only {
         HOST_BUS_SEEN, I3C2_BUS_HEALTHY, I3C_TARGET_ALIVE, RW_SYNC_NEEDED, SAVE_CONFIG_REQUESTED,
         SHARED_CONTROL_TABLE, SHARED_DC, TMAG_DETECTED,
     };
+    #[cfg(feature = "commander")]
     use crate::runners::commands::handle_unified_command;
 
     #[cfg(not(has_sensor_dma))]
@@ -195,6 +201,7 @@ mod dc_only {
         core::mem::MaybeUninit::uninit();
     static mut ASSEMBLY_STORE: core::mem::MaybeUninit<ActuatorAssembly<N_MOTORS, N_SENSORS>> =
         core::mem::MaybeUninit::uninit();
+    #[cfg(feature = "commander")]
     static mut COMMANDER_STORE: core::mem::MaybeUninit<CommanderNAxis<N_MOTORS, EmbassyClock>> =
         core::mem::MaybeUninit::uninit();
 
@@ -246,7 +253,11 @@ mod dc_only {
         flash_peri: embassy_stm32::Peri<'static, embassy_stm32::peripherals::FLASH>,
         dynamic_node_id: u8,
         mailbox_valid: bool,
-    ) -> (u8, [barefoc_core::kinematics::SharedServoState; N_MOTORS]) {
+    ) -> (
+        u8,
+        [barefoc_core::kinematics::SharedServoState; N_MOTORS],
+        [SensorLut1D<16>; 4],
+    ) {
         let flash = embassy_stm32::flash::Flash::new_blocking(
             flash_peri,
             embassy_stm32::flash::Config::default(),
@@ -254,8 +265,9 @@ mod dc_only {
         let mut storage = H5FlashStorage::new(flash);
         let mut boot_table = ControlTable::new();
         let mut boot_kin = KinematicsFlashConfig::default();
+        let mut boot_luts = [SensorLut1D::<16>::disabled(); 4];
         if storage
-            .load_config_v2(&mut boot_table, &mut boot_kin)
+            .load_config_v2_with_luts(&mut boot_table, &mut boot_kin, &mut boot_luts)
             .is_err()
         {
             boot_table.set_error_flag(error_flags::FLASH_CORRUPT);
@@ -319,58 +331,10 @@ mod dc_only {
         let mut initial_motors = [barefoc_core::kinematics::SharedServoState::new_with_defaults(
             crate::runners::board::shared_servo_defaults(),
         ); N_MOTORS];
-        let persisted_p_ang = boot_table.read_f32(REG_POS_P_GAIN);
-        let persisted_v_p = boot_table.read_f32(REG_VEL_P_GAIN);
-        let persisted_v_i = boot_table.read_f32(REG_VEL_I_GAIN);
-        let persisted_v_d = boot_table.read_f32(REG_VEL_D_GAIN);
-        let persisted_v_lim = boot_table.read_f32(REG_VOLTAGE_LIMIT);
-        let persisted_vel_lim = boot_table.read_f32(REG_VELOCITY_LIMIT);
-        let persisted_bus_hz = boot_table.sensor_bus_freq_hz();
-        let persisted_range = boot_table.sensor_range();
-        let persisted_avg = boot_table.sensor_averaging();
-        let persisted_crc = if boot_table.sensor_crc_enable() {
-            1u8
-        } else {
-            0u8
-        };
-        let persisted_tempco = boot_table.sensor_tempco();
-        let persisted_read_mode = boot_table.sensor_read_mode();
-        let persisted_gain_channel = boot_table.sensor_gain_channel();
-        let persisted_gain = boot_table.sensor_gain();
-        let persisted_offset_1 = boot_table.sensor_offset_1();
-        let persisted_offset_2 = boot_table.sensor_offset_2();
-        if persisted_p_ang.is_finite() && persisted_p_ang > 0.0 {
-            for m in initial_motors.iter_mut() {
-                m.p_angle = persisted_p_ang;
-                if persisted_v_p.is_finite() && persisted_v_p > 0.0 {
-                    m.pid_vel_p = persisted_v_p;
-                }
-                if persisted_v_i.is_finite() && persisted_v_i >= 0.0 {
-                    m.pid_vel_i = persisted_v_i;
-                }
-                if persisted_v_d.is_finite() && persisted_v_d >= 0.0 {
-                    m.pid_vel_d = persisted_v_d;
-                }
-                if persisted_v_lim.is_finite() && persisted_v_lim > 0.0 {
-                    m.voltage_limit = persisted_v_lim;
-                }
-                if persisted_vel_lim.is_finite() && persisted_vel_lim > 0.0 {
-                    m.velocity_limit = persisted_vel_lim;
-                }
-                if persisted_bus_hz > 0 {
-                    m.sensor_bus_freq_hz = persisted_bus_hz;
-                }
-                m.sensor_range = persisted_range;
-                m.sensor_averaging = persisted_avg;
-                m.sensor_crc_enable = persisted_crc;
-                m.sensor_tempco = persisted_tempco;
-                m.sensor_read_mode = persisted_read_mode;
-                m.sensor_gain_channel = persisted_gain_channel;
-                m.sensor_gain = persisted_gain;
-                m.sensor_offset_1 = persisted_offset_1;
-                m.sensor_offset_2 = persisted_offset_2;
-            }
-        }
+        barefoc_core::kinematics::SharedServoState::hydrate_all_from_control_table(
+            &mut initial_motors,
+            &boot_table,
+        );
 
         for (slot_idx, meta) in crate::bsp::SENSOR_SLOTS.iter().take(4).enumerate() {
             let default_ty =
@@ -394,7 +358,12 @@ mod dc_only {
             let mut dc = dc.borrow_mut();
             dc.motors = initial_motors;
             dc.kin = boot_kin.to_config();
-            dc.coupling_mask = clamp_coupling_mask(boot_kin.coupling_mask);
+            let raw_mask = boot_kin.coupling_mask;
+            dc.coupling_mask = if raw_mask & !0x3F != 0 {
+                0
+            } else {
+                clamp_coupling_mask(raw_mask)
+            };
             for i in 0..N_MOTORS.min(4) {
                 dc.sensor_map[i] = boot_kin.sensor_map[i];
             }
@@ -409,7 +378,7 @@ mod dc_only {
             }
         });
 
-        (active_node_id, initial_motors)
+        (active_node_id, initial_motors, boot_luts)
     }
 
     #[inline(never)]
@@ -419,6 +388,7 @@ mod dc_only {
         vbus_adc: crate::bsp::embassy_bsp::VbusAdcPeripherals,
         sbus: crate::bsp::embassy_bsp::SensorBusPeripherals,
         initial_motors: &[barefoc_core::kinematics::SharedServoState; N_MOTORS],
+        sensor_luts: &[SensorLut1D<16>; 4],
         boot_start: Instant,
     ) -> (
         &'static mut [DCMotorType; N_MOTORS],
@@ -538,17 +508,28 @@ mod dc_only {
         SHARED_CONTROL_TABLE.lock(|ct| {
             let table = ct.borrow();
             for slot_idx in 0..N_SENSORS {
-                let sensor = DcSensor::build_from_control_table(
-                    slot_idx,
-                    &table,
-                    Some(crate::hal::SharedI2cDevice::new(shared_i2c)),
-                    None,
-                );
-                let opt = if matches!(sensor, DcSensor::Fallback(_)) {
-                    None
+                let mut opt = None;
+                let max_attempts = if table.sensor_bus_addr(slot_idx) != 0 {
+                    3
                 } else {
-                    Some(sensor)
+                    1
                 };
+                for attempt in 0..max_attempts {
+                    if attempt > 0 {
+                        let _ = i2c1_bus.recover_bus();
+                        embassy_time::block_for(Duration::from_millis(5));
+                    }
+                    let sensor = DcSensor::build_from_control_table(
+                        slot_idx,
+                        &table,
+                        Some(crate::hal::SharedI2cDevice::new(shared_i2c)),
+                        None,
+                    );
+                    if !matches!(sensor, DcSensor::Fallback(_)) {
+                        opt = Some(sensor);
+                        break;
+                    }
+                }
                 // SAFETY: slot_sensors_ptr points at SENSOR_STORE element
                 // slot_idx, written exactly once here before any read.
                 unsafe {
@@ -622,7 +603,11 @@ mod dc_only {
             mot.link_driver(drv);
             mot.link_sensor(sensor);
             mot.link_current_sense(cs);
-            mot.sensor_direction = Direction::CCW;
+            mot.sensor_direction = if initial_motors[i].sensor_direction >= 0 {
+                Direction::CW
+            } else {
+                Direction::CCW
+            };
             mot.current_limit = initial_motors[i].current_limit;
             mot.controller = if mot_has_sensor {
                 MotionControlType::angle
@@ -657,17 +642,19 @@ mod dc_only {
         SHARED_DC.lock(|dc| {
             let mut dc = dc.borrow_mut();
             for i in 0..N_MOTORS {
-                let ang = motors_arr[i].shaft_angle();
+                let raw_ang = motors_arr[i].shaft_angle();
+                let user_ang = sensor_luts[i.min(3)].apply(raw_ang) - dc.motors[i].zero_offset;
                 dc.motors[i].enabled = false;
-                dc.motors[i].target = ang;
-                dc.motors[i].current_angle = ang;
-                dc.joint_targets[i] = ang;
-                dc.joint_angles[i] = ang;
+                dc.motors[i].controller_mode = motors_arr[i].controller as u8;
+                dc.motors[i].target = user_ang;
+                dc.motors[i].current_angle = user_ang;
+                dc.joint_targets[i] = raw_ang;
+                dc.joint_angles[i] = raw_ang;
             }
         });
         RW_SYNC_NEEDED.store(true, Ordering::Release);
 
-        let ang0 = motors_arr[0].shaft_angle();
+        let ang0 = sensor_luts[0].apply(motors_arr[0].shaft_angle()) - initial_motors[0].zero_offset;
         SHARED_CONTROL_TABLE.lock(|ct| {
             let mut table = ct.borrow_mut();
             table.write_f32(REG_GOAL_POSITION, ang0);
@@ -687,10 +674,11 @@ mod dc_only {
         motors: &'static mut [DCMotorType; N_MOTORS],
         mut i2c1_bus: Stm32I2cBusControl,
         leds: crate::bsp::embassy_bsp::StatusLedPeripherals,
-        has_sensor: bool,
+        mut has_sensor: bool,
         mut down: DownChannel,
         mut uart: Option<Uart<'static, Blocking>>,
         mut vsens_pin: Stm32AdcPin,
+        mut sensor_luts: [SensorLut1D<16>; 4],
     ) {
         // Lockout-recovery test hooks (never enabled in production builds):
         // panic here exercises panic -> failsafe -> BareBoot; hang here
@@ -718,25 +706,28 @@ mod dc_only {
             cfg.max_angle_jump_rad = 1.5;
             cfg.max_enable_step_rad = 0.5;
             cfg.runaway_timeout_ms = 150;
+            cfg.hard_overcurrent_a = 0.6;
             core::array::from_fn(|_| SafetySupervisor::new(cfg))
         });
         let mut calibrators: [AutonomousCalibrator; N_MOTORS] =
             core::array::from_fn(|_| AutonomousCalibrator::new(CalibrationConfig::default()));
         let mut calib1d_saved_mode: [Option<DcCalibSavedMode>; N_MOTORS] = [None; N_MOTORS];
-        #[cfg(kinematics_2dof)]
+        #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
         let mut calib2d =
             Autonomous2DCalibrator::<MAX_FLASH_LUT_POINTS>::new(Calib2DConfig::default());
-        #[cfg(kinematics_2dof)]
+        #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
         let mut calib2d_pair: Option<(usize, usize)> = None;
-        #[cfg(kinematics_2dof)]
+        #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
         let mut calib2d_use_joint_sensor = false;
-        #[cfg(kinematics_2dof)]
+        #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
         let mut calib2d_saved_mode: [DcCalibSavedMode; 2] = [DcCalibSavedMode {
             torque_controller: TorqueControlType::voltage,
             controller_mode: 0,
         }; 2];
-        #[cfg(kinematics_2dof)]
+        #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
         let mut calib2d_travel = DcFreedriveTravel::new([0.0, 0.0]);
+        #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
+        let mut calib2d_last_pop: u8 = 0;
         let mut last_bus_voltage: f32 = crate::bsp::DEFAULT_VOLTAGE_LIMIT;
         let mut last_mcu_temp: f32 = 25.0;
         let mut last_currents_a: [f32; N_MOTORS] = [0.0; N_MOTORS];
@@ -777,6 +768,7 @@ mod dc_only {
         let mut lpf_currents: [LowPassFilter<EmbassyClock>; N_MOTORS] =
             core::array::from_fn(|_| LowPassFilter::new(0.015, 0.001, &CLOCK));
 
+        #[cfg(feature = "commander")]
         let commander = unsafe {
             let ptr = (*core::ptr::addr_of_mut!(COMMANDER_STORE)).as_mut_ptr();
             ptr.write(CommanderNAxis::<N_MOTORS, EmbassyClock>::new_with_clock(
@@ -785,7 +777,9 @@ mod dc_only {
             &mut *ptr
         };
 
+        #[cfg(feature = "commander")]
         let mut rtt_buf = [0u8; 64];
+        #[cfg(feature = "commander")]
         let mut rtt_line: barefoc_core::LineBuffer<64> = barefoc_core::LineBuffer::new();
         let mut last_sensor_bus_freq_hz: u32 = i2c1_bus.bus_frequency_hz();
         let mut last_sensor_cfg: SensorConfig = SHARED_DC.lock(|s| {
@@ -820,6 +814,24 @@ mod dc_only {
             BoundaryLut2D::disabled()
         };
         let mut last_table_coupling = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().coupling_mask());
+        let (mut last_sensor_types, mut last_sensor_addrs) = SHARED_CONTROL_TABLE.lock(|ct| {
+            let t = ct.borrow();
+            let mut types = [0u8; 4];
+            let mut addrs = [0u8; 4];
+            for slot in 0..4 {
+                types[slot] = t.sensor_type(slot) as u8;
+                addrs[slot] = t.sensor_bus_addr(slot);
+            }
+            (types, addrs)
+        });
+        let mut last_sensor_map: [u8; 4] = SHARED_DC.lock(|dc| {
+            let s = dc.borrow();
+            let mut sm = [0u8; 4];
+            for i in 0..N_MOTORS.min(4) {
+                sm[i] = s.sensor_map[i];
+            }
+            sm
+        });
 
         rprintln!("{} 1kHz", crate::bsp::BOARD_NAME);
 
@@ -832,6 +844,29 @@ mod dc_only {
                 crate::hal::watchdog_feed();
             }
             loop_count = loop_count.wrapping_add(1);
+
+            if crate::runners::board::REBOOT_APP_REQUESTED.swap(false, Ordering::AcqRel) {
+                for m in motors.iter_mut() {
+                    m.disable();
+                }
+                // Let the host I2C ACK/status phase finish cleanly before resetting.
+                Timer::after_millis(5).await;
+                cortex_m::interrupt::disable();
+                crate::hal::watchdog_clear_boot_guard();
+                #[cfg(bus_i3c)]
+                let bus_type = bareboot_helper::BUS_TYPE_I3C;
+                #[cfg(bus_i2c)]
+                let bus_type = bareboot_helper::BUS_TYPE_I2C;
+                #[cfg(not(any(bus_i2c, bus_i3c)))]
+                let bus_type = 0;
+                let mb = crate::runners::board::SoftResetMailbox::new(
+                    crate::runners::board::REQUEST_APP,
+                    ACTIVE_NODE_ID.load(Ordering::Relaxed),
+                    bus_type,
+                );
+                crate::runners::board::write_soft_reset_mailbox(&mb);
+                cortex_m::peripheral::SCB::sys_reset();
+            }
 
             // Async DMA acquisition: one bounded await per sensor; the
             // blocking boards never compile this branch.
@@ -858,6 +893,9 @@ mod dc_only {
                 crate::hal::watchdog_clear_boot_guard();
                 BOOT_GUARD_CLEARED.store(true, Ordering::Relaxed);
             }
+
+            #[cfg(any(bus_i3c, bus_i2c))]
+            let _ = comms::apply_pending_sensor_lut_cmd(&mut sensor_luts);
 
             let table_coupling = SHARED_CONTROL_TABLE.lock(|ct| ct.borrow().coupling_mask());
             if table_coupling != last_table_coupling {
@@ -901,48 +939,12 @@ mod dc_only {
                     } else {
                         BoundaryLut2D::disabled()
                     };
-                    assembly.set_2dof_diff_matrix([
-                        [kin.diff_matrix[0], kin.diff_matrix[1]],
-                        [kin.diff_matrix[2], kin.diff_matrix[3]],
-                    ]);
                 }
-                assembly.outer_downsample = (kin.outer_downsample as u32).max(1);
                 #[cfg(kinematics_2dof)]
                 let (ja_idx, jb_idx) = resolve_2dof_pair(coupling_mask, None).unwrap_or((0, 1));
                 #[cfg(not(kinematics_2dof))]
                 let (ja_idx, jb_idx) = (0usize, 1usize);
-                if let Some(ja) = assembly.joints.get_mut(ja_idx) {
-                    ja.gear_ratio = kin.gear_ratio;
-                    ja.backlash = kin.backlash_delta;
-                    ja.pid_p = kin.outer_pid_alpha[0];
-                    ja.pid_i = kin.outer_pid_alpha[1];
-                    ja.pid_d = kin.outer_pid_alpha[2];
-                    ja.max_vel = kin.outer_pid_alpha[3];
-                    ja.outer_controller =
-                        barefoc_core::kinematics::OuterController::from_mode_byte(
-                            kin.outer_controller_alpha,
-                        );
-                    ja.adrc_omega_c = kin.adrc_alpha[0];
-                    ja.adrc_omega_o = kin.adrc_alpha[1];
-                    ja.adrc_b0 = kin.adrc_alpha[2];
-                    ja.adrc_limit = kin.adrc_alpha[3];
-                }
-                if let Some(jb) = assembly.joints.get_mut(jb_idx) {
-                    jb.gear_ratio = kin.gear_ratio;
-                    jb.backlash = kin.backlash_delta;
-                    jb.pid_p = kin.outer_pid_beta[0];
-                    jb.pid_i = kin.outer_pid_beta[1];
-                    jb.pid_d = kin.outer_pid_beta[2];
-                    jb.max_vel = kin.outer_pid_beta[3];
-                    jb.outer_controller =
-                        barefoc_core::kinematics::OuterController::from_mode_byte(
-                            kin.outer_controller_beta,
-                        );
-                    jb.adrc_omega_c = kin.adrc_beta[0];
-                    jb.adrc_omega_o = kin.adrc_beta[1];
-                    jb.adrc_b0 = kin.adrc_beta[2];
-                    jb.adrc_limit = kin.adrc_beta[3];
-                }
+                assembly.apply_kinematics_config(&kin, ja_idx, jb_idx);
             }
 
             let target_freq_hz = motor_states[0].sensor_bus_freq_hz;
@@ -973,6 +975,105 @@ mod dc_only {
                     last_sensor_cfg = target_sensor_cfg;
                 }
             }
+            let plane_dirty = crate::runners::comms::take_angle_plane_dirty_mask();
+            if plane_dirty != 0 {
+                for m_idx in 0..N_MOTORS {
+                    let s_slot = sensor_map.get(m_idx).copied().unwrap_or(m_idx as u8) as usize;
+                    if s_slot < 4 && (plane_dirty & (1u8 << s_slot)) != 0 {
+                        let plane = SHARED_CONTROL_TABLE
+                            .lock(|ct| ct.borrow().sensor_angle_plane(s_slot));
+                        if let Some(sensor) = motors[m_idx].sensor_mut() {
+                            #[cfg(has_sensor_dma)]
+                            let _ = sensor.set_angle_plane_async(plane).await;
+                            #[cfg(not(has_sensor_dma))]
+                            let _ = sensor.set_angle_plane(plane);
+                        }
+                    }
+                }
+            }
+
+            // Runtime sensor hot-rebind: when all motors are disarmed and any
+            // slot type, bus address, or motor->sensor mapping changes, rebuild
+            // the affected sensor slot(s) live without a power cycle.
+            let (cur_sensor_types, cur_sensor_addrs) = SHARED_CONTROL_TABLE.lock(|ct| {
+                let t = ct.borrow();
+                let mut types = [0u8; 4];
+                let mut addrs = [0u8; 4];
+                for slot in 0..4 {
+                    types[slot] = t.sensor_type(slot) as u8;
+                    addrs[slot] = t.sensor_bus_addr(slot);
+                }
+                (types, addrs)
+            });
+            let mut cur_sensor_map = [0u8; 4];
+            for i in 0..N_MOTORS.min(4) {
+                cur_sensor_map[i] = sensor_map[i];
+            }
+            let sensor_cfg_changed = cur_sensor_types != last_sensor_types
+                || cur_sensor_addrs != last_sensor_addrs
+                || cur_sensor_map != last_sensor_map;
+            if sensor_cfg_changed && !motors.iter().any(|m| m.enabled != 0) {
+                let _ = i2c1_bus.recover_bus();
+                let table = SHARED_CONTROL_TABLE.lock(|ct| *ct.borrow());
+                for i in 0..N_MOTORS {
+                    let old_slot = last_sensor_map[i.min(3)] as usize;
+                    let new_slot = cur_sensor_map[i.min(3)] as usize;
+                    let slot_changed = old_slot != new_slot;
+                    let slot_cfg_changed = new_slot < 4
+                        && (cur_sensor_types[new_slot] != last_sensor_types[new_slot]
+                            || cur_sensor_addrs[new_slot] != last_sensor_addrs[new_slot]);
+                    if !slot_changed && !slot_cfg_changed {
+                        continue;
+                    }
+                    let new_sensor = if new_slot < N_SENSORS {
+                        #[cfg(not(has_sensor_dma))]
+                        {
+                            let shared_i2c: &'static RefCell<I2c<'static, Blocking, Master>> =
+                                unsafe { &*(*core::ptr::addr_of!(SENSOR_I2C_BUS)).as_ptr() };
+                            DcSensor::build_from_control_table(
+                                new_slot,
+                                &table,
+                                Some(crate::hal::SharedI2cDevice::new(shared_i2c)),
+                                None,
+                            )
+                        }
+                        #[cfg(has_sensor_dma)]
+                        {
+                            let shared_i2c: &'static RefCell<
+                                I2c<'static, embassy_stm32::mode::Async, Master>,
+                            > = unsafe { &*(*core::ptr::addr_of!(SENSOR_I2C_BUS)).as_ptr() };
+                            DcSensor::build_from_control_table_async(
+                                new_slot,
+                                &table,
+                                Some(crate::hal::SharedI2cDevice::new(shared_i2c)),
+                                None,
+                            )
+                            .await
+                        }
+                    } else {
+                        DcSensor::Fallback(DummySensor::new())
+                    };
+                    motors[i].link_sensor(new_sensor);
+                    mag_xyz[i] = [0.0; 4];
+                    #[cfg(has_sensor_dma)]
+                    {
+                        sensor_errors[i] = 0;
+                    }
+                    let ang = motors[i].shaft_angle();
+                    motors[i].target = ang;
+                }
+                last_sensor_types = cur_sensor_types;
+                last_sensor_addrs = cur_sensor_addrs;
+                last_sensor_map = cur_sensor_map;
+                has_sensor = motors.iter().any(|m| {
+                    m.sensor()
+                        .map(|s| !matches!(s, DcSensor::Fallback(_)))
+                        .unwrap_or(false)
+                });
+                TMAG_DETECTED.store(has_sensor, Ordering::Relaxed);
+                RW_SYNC_NEEDED.store(true, Ordering::Release);
+                rprintln!("Sensor rebind: map={:?} det={}", last_sensor_map, has_sensor);
+            }
 
             let mut motor_states = motor_states;
             #[cfg(kinematics_2dof)]
@@ -980,7 +1081,7 @@ mod dc_only {
                 [kin.diff_matrix[0], kin.diff_matrix[1]],
                 [kin.diff_matrix[2], kin.diff_matrix[3]],
             ]);
-            #[cfg(kinematics_2dof)]
+            #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
             {
                 for i in 0..N_MOTORS {
                     let cmd = motor_states[i].calib_cmd;
@@ -1070,21 +1171,27 @@ mod dc_only {
                                             ),
                                         );
                                     }
+                                    calib2d_last_pop = 0;
                                     SHARED_DC.lock(|dc| {
                                         let mut s = dc.borrow_mut();
                                         s.calib_2d_progress = 0;
+                                        s.kin.boundary_r_max = [0.0; MAX_FLASH_LUT_POINTS];
                                         s.motors[ia].enabled = true;
                                         s.motors[ib].enabled = true;
-                                        s.motors[ia].controller_mode = 2;
-                                        s.motors[ib].controller_mode = 2;
+                                        s.motors[ia].controller_mode =
+                                            MotionControlType::torque as u8;
+                                        s.motors[ib].controller_mode =
+                                            MotionControlType::torque as u8;
                                         s.motors[ia].target = 0.0;
                                         s.motors[ib].target = 0.0;
                                     });
                                     RW_SYNC_NEEDED.store(true, Ordering::Release);
                                     motor_states[ia].enabled = true;
                                     motor_states[ib].enabled = true;
-                                    motor_states[ia].controller_mode = 2;
-                                    motor_states[ib].controller_mode = 2;
+                                    motor_states[ia].controller_mode =
+                                        MotionControlType::torque as u8;
+                                    motor_states[ib].controller_mode =
+                                        MotionControlType::torque as u8;
                                     motor_states[ia].target = 0.0;
                                     motor_states[ib].target = 0.0;
                                     rprintln!("2D sweep ({}, {})", ia, ib);
@@ -1105,9 +1212,12 @@ mod dc_only {
                                 calib2d.start_freedrive(j0);
                                 calib2d_travel = DcFreedriveTravel::new(init_m);
                                 calib2d_pair = Some((ia, ib));
+                                calib2d_last_pop = 0;
                                 SHARED_DC.lock(|dc| {
                                     let mut s = dc.borrow_mut();
                                     s.calib_2d_progress = 0;
+                                    s.kin.boundary_center = j0;
+                                    s.kin.boundary_r_max = [0.0; MAX_FLASH_LUT_POINTS];
                                     s.motors[ia].enabled = false;
                                     s.motors[ib].enabled = false;
                                 });
@@ -1138,7 +1248,14 @@ mod dc_only {
                                     motor_states[ib].current_limit,
                                     ib,
                                 );
-                                SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = 0);
+                                SHARED_DC.lock(|dc| {
+                                    let mut dc = dc.borrow_mut();
+                                    dc.calib_2d_progress = 0;
+                                    dc.motors[ia].enabled = false;
+                                    dc.motors[ib].enabled = false;
+                                    dc.motors[ia].calib_cmd = 0;
+                                    dc.motors[ib].calib_cmd = 0;
+                                });
                                 motor_states[ia].enabled = false;
                                 motor_states[ib].enabled = false;
                                 motor_states[ia].controller_mode =
@@ -1215,10 +1332,10 @@ mod dc_only {
                         let mut dc = dc.borrow_mut();
                         dc.motors[i].calib_cmd = 0;
                         dc.motors[i].enabled = true;
-                        dc.motors[i].controller_mode = 3;
+                        dc.motors[i].controller_mode = MotionControlType::velocity as u8;
                     });
                     motor_states[i].enabled = true;
-                    motor_states[i].controller_mode = 3;
+                    motor_states[i].controller_mode = MotionControlType::velocity as u8;
                     RW_SYNC_NEEDED.store(true, Ordering::Release);
                 } else if (s.calib_cmd == 2 || s.calib_cmd == 8)
                     && calibrators[i].is_discovering_limits()
@@ -1234,6 +1351,49 @@ mod dc_only {
                     RW_SYNC_NEEDED.store(true, Ordering::Release);
                 }
 
+                #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
+                if !s.enabled
+                    && (calib2d.is_star_scan_active() || calib2d.is_perimeter_sweep_active())
+                    && calib2d_pair
+                        .map(|(ia, ib)| i == ia || i == ib)
+                        .unwrap_or(false)
+                {
+                    let _ = calib2d.handle_command(CalibCommand::Abort);
+                    if let Some((ia, ib)) = calib2d_pair.take() {
+                        restore_probe_and_publish(
+                            &mut motors[ia],
+                            calib2d_saved_mode[0],
+                            motor_states[ia].current_limit,
+                            ia,
+                        );
+                        restore_probe_and_publish(
+                            &mut motors[ib],
+                            calib2d_saved_mode[1],
+                            motor_states[ib].current_limit,
+                            ib,
+                        );
+                        SHARED_DC.lock(|dc| {
+                            let mut dc = dc.borrow_mut();
+                            dc.calib_2d_progress = 0;
+                            dc.motors[ia].enabled = false;
+                            dc.motors[ib].enabled = false;
+                            dc.motors[ia].calib_cmd = 0;
+                            dc.motors[ib].calib_cmd = 0;
+                        });
+                        motor_states[ia].enabled = false;
+                        motor_states[ib].enabled = false;
+                        motor_states[ia].controller_mode =
+                            calib2d_saved_mode[0].controller_mode;
+                        motor_states[ib].controller_mode =
+                            calib2d_saved_mode[1].controller_mode;
+                        motor_states[ia].calib_cmd = 0;
+                        motor_states[ib].calib_cmd = 0;
+                    }
+                    RW_SYNC_NEEDED.store(true, Ordering::Release);
+                    rprintln!("2D calibration aborted by disable");
+                }
+
+                let s = motor_states[i];
                 let mot = &mut motors[i];
                 if s.enabled && mot.enabled == 0 {
                     supervisors[i].clear_faults();
@@ -1244,17 +1404,7 @@ mod dc_only {
                     });
                     mot.enable();
                 } else if !s.enabled && mot.enabled != 0 {
-                    #[cfg(kinematics_2dof)]
-                    let calib_owns = (calib2d.is_star_scan_active()
-                        || calib2d.is_perimeter_sweep_active())
-                        && calib2d_pair
-                            .map(|(ia, ib)| i == ia || i == ib)
-                            .unwrap_or(false);
-                    #[cfg(not(kinematics_2dof))]
-                    let calib_owns = false;
-                    if !calib_owns {
-                        mot.disable();
-                    }
+                    mot.disable();
                 }
 
                 mot.velocity_limit = s.velocity_limit;
@@ -1263,12 +1413,19 @@ mod dc_only {
                 mot.PID_velocity.set_i(s.pid_vel_i);
                 mot.PID_velocity.set_d(s.pid_vel_d);
 
-                match s.controller_mode {
-                    0 => mot.controller = MotionControlType::angle,
-                    1 => mot.controller = MotionControlType::velocity_openloop,
-                    2 => mot.controller = MotionControlType::torque,
-                    3 => mot.controller = MotionControlType::velocity,
-                    _ => {}
+                let desired_dir = if s.sensor_direction >= 0 {
+                    Direction::CW
+                } else {
+                    Direction::CCW
+                };
+                if mot.sensor_direction != desired_dir {
+                    mot.sensor_direction = desired_dir;
+                    mot.PID_velocity.reset();
+                    mot.P_angle.reset();
+                }
+
+                if let Ok(mode) = MotionControlType::try_from(s.controller_mode) {
+                    mot.controller = mode;
                 }
 
                 {
@@ -1284,7 +1441,7 @@ mod dc_only {
                     } else {
                         s.stall_timeout_ms
                     };
-                    #[cfg(kinematics_2dof)]
+                    #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
                     if (calib2d.is_star_scan_active() || calib2d.is_perimeter_sweep_active())
                         && calib2d_pair
                             .map(|(ia, ib)| i == ia || i == ib)
@@ -1310,22 +1467,39 @@ mod dc_only {
                     }
                 }
 
-                if i == 0 {
+                if has_sensor {
                     if let Some(sensor) = mot.sensor() {
-                        // Rate-limited to ~1/s (1 ms loop): persistent read
-                        // errors, or an exact-zero field (brownout config
-                        // loss: reads succeed, conversions stopped).
-                        let fault = sensor.consecutive_errors() >= 3
-                            || (has_sensor && mag_xyz[0][3] == 0.0);
-                        if fault && loop_count & 0x7F == 0 {
+                        // Rate-limited to ~1/s per slot (1 ms loop, 1024 ticks),
+                        // staggered by slot index: persistent read errors, or an
+                        // exact-zero field (brownout config loss / standby:
+                        // reads succeed, conversions stopped).
+                        let fault = sensor.consecutive_errors() >= 3 || mag_xyz[i][3] == 0.0;
+                        if fault && ((loop_count.wrapping_add((i as u32) * 32)) & 0x3FF == 0) {
                             let _ = i2c1_bus.recover_bus();
                             // Rewrite cached TMAG configuration: a brownout
                             // POR resets device registers while the driver
                             // cache desyncs (reads then succeed with zero
                             // conversions until reconfigured).
-                            if let Some(sensor) = mot.sensor_mut() {
-                                let _ = sensor.recover();
-                                let _ = sensor.apply_sensor_config(last_sensor_cfg);
+                            #[cfg(has_sensor_dma)]
+                            {
+                                let slot = sensor_map.get(i).copied().unwrap_or(i as u8) as usize;
+                                let angle_plane = if slot < 4 {
+                                    SHARED_CONTROL_TABLE
+                                        .lock(|ct| ct.borrow().sensor_angle_plane(slot))
+                                } else {
+                                    0
+                                };
+                                if let Some(sensor) = mot.sensor_mut() {
+                                    let _ =
+                                        sensor.recover_async(last_sensor_cfg, angle_plane).await;
+                                }
+                            }
+                            #[cfg(not(has_sensor_dma))]
+                            {
+                                if let Some(sensor) = mot.sensor_mut() {
+                                    let _ = sensor.recover();
+                                    let _ = sensor.apply_sensor_config(last_sensor_cfg);
+                                }
                             }
                         }
                     }
@@ -1352,7 +1526,7 @@ mod dc_only {
                 } else {
                     None
                 };
-                #[cfg(kinematics_2dof)]
+                #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
                 let active_probe_lim = if active_probe_lim.is_none()
                     && (calib2d.is_star_scan_active() || calib2d.is_perimeter_sweep_active())
                     && calib2d_pair
@@ -1370,7 +1544,7 @@ mod dc_only {
                         enabled: mot.enabled != 0,
                         control_mode: mot.controller,
                         target: s.target,
-                        angle: mot.shaft_angle(),
+                        angle: sensor_luts[i.min(3)].apply(mot.shaft_angle()) - s.zero_offset,
                         velocity: mot.shaft_velocity(),
                         applied_voltage: mot.voltage.q,
                         current_a: last_currents_a[i],
@@ -1444,10 +1618,13 @@ mod dc_only {
                                 if let Some(angles) = mag.plane_angles_guarded(
                                     tmag_rs::MagneticField3D::DEFAULT_MIN_MAGNITUDE_MT,
                                 ) {
+                                    #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
+                                    let calib2d_busy = calib2d.is_perimeter_sweep_active()
+                                        || calib2d.is_star_scan_active();
+                                    #[cfg(not(all(kinematics_2dof, feature = "calib-2d")))]
+                                    let calib2d_busy = false;
                                     #[cfg(kinematics_2dof)]
-                                    let unwrapped = if !calib2d.is_perimeter_sweep_active()
-                                        && !calib2d.is_star_scan_active()
-                                        && boundary_lut.fits_within_pi()
+                                    let unwrapped = if !calib2d_busy && boundary_lut.fits_within_pi()
                                     {
                                         unwrap_2dof.update_anchored(angles, boundary_lut.center)
                                     } else {
@@ -1477,10 +1654,13 @@ mod dc_only {
             #[cfg(kinematics_2dof)]
             if coupling_mask != 0 {
                 if let Some((ia, ib)) = resolve_2dof_pair(coupling_mask, None) {
-                    if !calib2d.is_star_scan_active()
-                        && !calib2d.is_perimeter_sweep_active()
-                        && !calib2d.is_freedrive_active()
-                    {
+                    #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
+                    let calib2d_active = calib2d.is_star_scan_active()
+                        || calib2d.is_perimeter_sweep_active()
+                        || calib2d.is_freedrive_active();
+                    #[cfg(not(all(kinematics_2dof, feature = "calib-2d")))]
+                    let calib2d_active = false;
+                    if !calib2d_active {
                         let raw_target = [
                             joint_targets[0],
                             joint_targets.get(1).copied().unwrap_or(0.0),
@@ -1491,7 +1671,7 @@ mod dc_only {
                             raw_target
                         };
                         #[cfg(has_dc)]
-                        if motor_states[ia].controller_mode == 2 {
+                        if motor_states[ia].controller_mode == MotionControlType::torque as u8 {
                             assembly.joint_deadband = 0.04;
                             assembly.stiction_ff = 3.2;
                         } else {
@@ -1505,8 +1685,10 @@ mod dc_only {
                 }
             }
 
-            #[cfg(kinematics_2dof)]
+            let mut calib2d_handled = false;
+            #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
             if calib2d.is_perimeter_sweep_active() {
+                calib2d_handled = true;
                 if let Some((ia, ib)) = calib2d_pair {
                     let cur_j = if calib2d_use_joint_sensor {
                         last_2dof_angles
@@ -1553,7 +1735,20 @@ mod dc_only {
                             // Chords 10-30, Nudges 30-45, Star 45-85,
                             // Recentre 85-100.
                             let progress = calib2d.progress;
-                            SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = progress);
+                            let pop = calib2d.sweep_populated_count();
+                            let rays_dirty = pop != calib2d_last_pop;
+                            SHARED_DC.lock(|dc| {
+                                let mut s = dc.borrow_mut();
+                                s.calib_2d_progress = progress;
+                                if rays_dirty {
+                                    s.kin.boundary_center = calib2d.sweep_center();
+                                    s.kin.boundary_r_max = *calib2d.sweep_r_max();
+                                }
+                            });
+                            if rays_dirty {
+                                calib2d_last_pop = pop;
+                                RW_SYNC_NEEDED.store(true, Ordering::Release);
+                            }
                         }
                         Ok(Some(res)) => {
                             restore_probe_and_publish(
@@ -1612,24 +1807,50 @@ mod dc_only {
                     }
                     for k in 0..N_MOTORS {
                         if k != ia && k != ib {
-                            motors[k].move_motor(clamped_targets[k]);
+                            let motor_target = if motors[k].controller == MotionControlType::angle {
+                                sensor_luts[k.min(3)]
+                                    .inverse(clamped_targets[k] + motor_states[k].zero_offset)
+                            } else {
+                                clamped_targets[k]
+                            };
+                            motors[k].move_motor(motor_target);
                         }
                     }
                 }
             } else if calib2d.is_freedrive_active() {
+                calib2d_handled = true;
                 if let Some((ia, ib)) = calib2d_pair {
                     let ma = [motors[ia].shaft_angle(), motors[ib].shaft_angle()];
                     calib2d_travel.observe(ma);
                     calib2d.sample_freedrive(diff_tx.forward(&ma));
                     let cnt = calib2d.freedrive_populated_count();
-                    SHARED_DC.lock(|dc| dc.borrow_mut().calib_2d_progress = cnt);
+                    let rays_dirty = cnt != calib2d_last_pop;
+                    SHARED_DC.lock(|dc| {
+                        let mut s = dc.borrow_mut();
+                        s.calib_2d_progress = cnt;
+                        if rays_dirty {
+                            s.kin.boundary_center = calib2d.freedrive_center();
+                            s.kin.boundary_r_max = *calib2d.freedrive_r_max();
+                        }
+                    });
+                    if rays_dirty {
+                        calib2d_last_pop = cnt;
+                        RW_SYNC_NEEDED.store(true, Ordering::Release);
+                    }
                     for k in 0..N_MOTORS {
                         if k != ia && k != ib {
-                            motors[k].move_motor(clamped_targets[k]);
+                            let motor_target = if motors[k].controller == MotionControlType::angle {
+                                sensor_luts[k.min(3)]
+                                    .inverse(clamped_targets[k] + motor_states[k].zero_offset)
+                            } else {
+                                clamped_targets[k]
+                            };
+                            motors[k].move_motor(motor_target);
                         }
                     }
                 }
-            } else {
+            }
+            if !calib2d_handled {
                 let mut wrapped: [&mut DCMotorType; N_MOTORS] = motors.each_mut();
                 let mut any_1dof_calib = false;
                 for i in 0..N_MOTORS {
@@ -1682,7 +1903,14 @@ mod dc_only {
                 if assembly.coupling_mask() == 0 || any_1dof_calib {
                     for i in 0..N_MOTORS {
                         if !calibrators[i].is_discovering_limits() {
-                            MotorControl::move_motor(&mut *wrapped[i], clamped_targets[i], &CLOCK);
+                            let motor_target = if wrapped[i].controller == MotionControlType::angle
+                            {
+                                sensor_luts[i.min(3)]
+                                    .inverse(clamped_targets[i] + motor_states[i].zero_offset)
+                            } else {
+                                clamped_targets[i]
+                            };
+                            MotorControl::move_motor(&mut *wrapped[i], motor_target, &CLOCK);
                         }
                     }
                 } else {
@@ -1696,7 +1924,13 @@ mod dc_only {
                 let mut wrapped: [&mut DCMotorType; N_MOTORS] = motors.each_mut();
                 if assembly.coupling_mask() == 0 {
                     for i in 0..N_MOTORS {
-                        MotorControl::move_motor(&mut *wrapped[i], clamped_targets[i], &CLOCK);
+                        let motor_target = if wrapped[i].controller == MotionControlType::angle {
+                            sensor_luts[i.min(3)]
+                                .inverse(clamped_targets[i] + motor_states[i].zero_offset)
+                        } else {
+                            clamped_targets[i]
+                        };
+                        MotorControl::move_motor(&mut *wrapped[i], motor_target, &CLOCK);
                     }
                 } else {
                     let mut channels = crate::runners::motor_channel::dc_channel_views(wrapped);
@@ -1705,12 +1939,14 @@ mod dc_only {
             }
 
             let mut measured_currents = [0.0f32; N_MOTORS];
+            let mut raw_angles = [0.0f32; N_MOTORS];
             let mut shaft_angles = [0.0f32; N_MOTORS];
             let mut shaft_vels = [0.0f32; N_MOTORS];
             let mut statuses = [0u8; N_MOTORS];
 
             for i in 0..N_MOTORS {
-                let shaft_ang = motors[i].shaft_angle();
+                let raw_ang = motors[i].shaft_angle();
+                let shaft_ang = sensor_luts[i.min(3)].apply(raw_ang) - motor_states[i].zero_offset;
                 let shaft_vel = motors[i].shaft_velocity();
                 let raw_ma = motors[i]
                     .current_sense_mut()
@@ -1719,25 +1955,14 @@ mod dc_only {
                 let cur_ma = lpf_currents[i].update(raw_ma, &CLOCK);
                 let stat = motors[i].motor_status as u8;
 
-                // Hard 600 mA trip, independent of the configured current
-                // limit (pre-unification DC runner behavior; the safety
-                // supervisor additionally trips at the configured limit).
-                if cur_ma > 600.0 && motors[i].enabled != 0 {
-                    rprintln!("OC trip m{}: {}mA", i, cur_ma as i32);
-                    motors[i].disable();
-                    SHARED_DC.lock(|dc| {
-                        dc.borrow_mut().motors[i].enabled = false;
-                    });
-                    SHARED_CONTROL_TABLE.lock(|ct| {
-                        ct.borrow_mut().set_error_flag(error_flags::OVERCURRENT);
-                    });
-                }
-
                 measured_currents[i] = cur_ma;
+                raw_angles[i] = raw_ang;
                 shaft_angles[i] = shaft_ang;
                 shaft_vels[i] = shaft_vel;
                 statuses[i] = stat;
             }
+            #[cfg(any(bus_i3c, bus_i2c))]
+            comms::publish_raw_angles(&raw_angles);
 
             let raw_vsens = vsens_pin.read() as f32;
             let bus_voltage = (raw_vsens * 3.3 / 4095.0) * crate::bsp::VBUS_DIVIDER_SCALE;
@@ -1795,24 +2020,11 @@ mod dc_only {
                 };
                 table.set_coupling_mask(clamp_coupling_mask(dc_coupling));
                 last_table_coupling = table.coupling_mask();
-                table.write_f32(REG_POS_P_GAIN, dc_motors[sel].p_angle);
-                table.write_f32(REG_VEL_P_GAIN, dc_motors[sel].pid_vel_p);
-                table.write_f32(REG_VEL_I_GAIN, dc_motors[sel].pid_vel_i);
-                table.write_f32(REG_VEL_D_GAIN, dc_motors[sel].pid_vel_d);
-                table.write_f32(REG_VOLTAGE_LIMIT, dc_motors[sel].voltage_limit);
-                table.write_f32(REG_VELOCITY_LIMIT, dc_motors[sel].velocity_limit);
-                table.write_f32(REG_CURRENT_LIMIT, dc_motors[sel].current_limit);
-                table.set_motor_homing_offset(0, dc_motors[0].current_angle);
-                table.set_sensor_bus_freq_hz(dc_motors[0].sensor_bus_freq_hz);
-                table.set_sensor_range(dc_motors[0].sensor_range);
-                table.set_sensor_averaging(dc_motors[0].sensor_averaging);
-                table.set_sensor_crc_enable(dc_motors[0].sensor_crc_enable != 0);
-                table.set_sensor_tempco(dc_motors[0].sensor_tempco);
-                table.set_sensor_read_mode(dc_motors[0].sensor_read_mode);
-                table.set_sensor_gain_channel(dc_motors[0].sensor_gain_channel);
-                table.set_sensor_gain(dc_motors[0].sensor_gain);
-                table.set_sensor_offset_1(dc_motors[0].sensor_offset_1);
-                table.set_sensor_offset_2(dc_motors[0].sensor_offset_2);
+                barefoc_core::kinematics::SharedServoState::sync_to_control_table(
+                    &dc_motors,
+                    sel,
+                    &mut table,
+                );
 
                 let desired_pwm_hz = table.pwm_frequency_hz();
                 if desired_pwm_hz != active_pwm_freq_hz {
@@ -1837,7 +2049,12 @@ mod dc_only {
                 table.enforce_limits();
 
                 table.write_f32(REG_PRESENT_BUS_VOLTAGE, bus_voltage);
-                table.write_f32(REG_PRESENT_TEMPERATURE, mcu_temp);
+                // `REG_PRESENT_TEMPERATURE` (`0x142`) is a `u16` register; writing an
+                // `f32` spills 2 bytes into `REG_PRESENT_POSITION` (`0x144`).
+                table.write_u16(
+                    REG_PRESENT_TEMPERATURE,
+                    mcu_temp.clamp(0.0, u16::MAX as f32) as u16,
+                );
                 table.write_f32(REG_PRESENT_CURRENT, max_current_a);
                 table.write_f32(REG_PRESENT_POSITION, shaft_angles[0]);
                 table.write_f32(REG_PRESENT_VELOCITY, shaft_vels[0]);
@@ -1863,27 +2080,12 @@ mod dc_only {
                     let mut shared_dev = crate::hal::SharedI2cDevice::new(shared_i2c);
                     let mut found =
                         [DiscoveredSensor::empty(); barefoc_core::MAX_DISCOVERED_SENSORS];
-                    let count = barefoc_core::scan_i2c_all(
+                    let count = barefoc_core::scan_i2c_all_with_health(
                         &mut shared_dev,
                         |freq| {
                             let _ = i2c1_bus.set_bus_frequency_hz(freq);
                         },
-                        |i2c, addr| {
-                            use embedded_hal::i2c::I2c as _;
-                            if tmag_rs::probe_device(i2c, addr).is_ok() {
-                                Some(barefoc_core::control_table::SENSOR_TYPE_TMAG5273)
-                            } else if barefoc_drivers::encoders::i2c::as5600::probe_device(
-                                i2c, addr,
-                            )
-                            .is_ok()
-                            {
-                                Some(barefoc_core::control_table::SENSOR_TYPE_AS5600)
-                            } else if i2c.read(addr, &mut [0u8; 1]).is_ok() {
-                                Some(0xFF)
-                            } else {
-                                None
-                            }
-                        },
+                        |i2c, addr| crate::runners::sensor::probe_i2c_sensor_with_health(i2c, addr),
                         &mut found,
                     );
                     let restore_hz = {
@@ -1918,6 +2120,22 @@ mod dc_only {
                     crate::runners::board::SENSOR_PROXY_RESULT_DIRTY.store(true, Ordering::Release);
                 }
 
+        #[cfg(has_sensor_dma)]
+                if crate::runners::board::SENSOR_PROXY_REQUESTED.swap(false, Ordering::AcqRel) {
+                    let any_armed = motors.iter().any(|m| m.enabled != 0);
+                    let status = if any_armed {
+                        barefoc_core::SENSOR_PROXY_STATUS_MOTORS_ARMED
+                    } else {
+                        barefoc_core::SENSOR_PROXY_STATUS_UNSUPPORTED_BUS
+                    };
+                    SHARED_DC.lock(|dc| {
+                        let mut s = dc.borrow_mut();
+                        s.sensor_proxy.cmd = barefoc_core::SENSOR_PROXY_CMD_NONE;
+                        s.sensor_proxy_status = status;
+                    });
+                    crate::runners::board::SENSOR_PROXY_RESULT_DIRTY.store(true, Ordering::Release);
+                }
+
                 // Transactional apply at this safe tick boundary: if the
                 // host staged a profile (burst writes) and requested
                 // CMD_APPLY_CONFIG, validate the whole table and bump
@@ -1941,9 +2159,10 @@ mod dc_only {
                     table.set_node_id(ACTIVE_NODE_ID.load(Ordering::Relaxed));
                     GLOBAL_STORAGE.lock(|gs| {
                         if let Some(ref mut st) = *gs.borrow_mut() {
-                            let _ = st.save_config_v2(
+                            let _ = st.save_config_v2_with_luts(
                                 &table,
                                 &KinematicsFlashConfig::from_config(kin_snap),
+                                &sensor_luts,
                             );
                         }
                     });
@@ -2012,6 +2231,7 @@ mod dc_only {
                 }
             });
 
+            #[cfg(feature = "commander")]
             if loop_count % 10 == 0 {
                 let count = down.read(&mut rtt_buf);
                 for &b in &rtt_buf[..count] {
@@ -2153,8 +2373,10 @@ mod dc_only {
             None => (0, false),
         };
 
-        let (active_node_id, initial_motors) =
+        let (active_node_id, initial_motors, boot_luts) =
             load_boot_config(p.FLASH, dynamic_node_id, mailbox_valid);
+        #[cfg(any(bus_i3c, bus_i2c))]
+        comms::set_boot_sensor_luts(boot_luts);
 
         #[cfg(bus_i3c)]
         {
@@ -2201,13 +2423,7 @@ mod dc_only {
                 // Demote all other IRQs from reset default 0x00 to P2 (0x20)
                 // so I2C2_EV/I2C2_ER at P0 (0x00) and TIM7 at P1 (0x10)
                 // preempt every peripheral/motor ISR promptly.
-                const NVIC_IPR_BASE: *mut u8 = 0xE000_E400 as *mut u8;
-                for irq in 0..128usize {
-                    let cur = core::ptr::read_volatile(NVIC_IPR_BASE.add(irq));
-                    if cur == 0 || cur == 0x10 {
-                        core::ptr::write_volatile(NVIC_IPR_BASE.add(irq), 0x20);
-                    }
-                }
+                barefoc_stm32::stm32h5::platform::demote_default_irq_priorities(0x20);
                 // Highest priority: I2C byte capture / 0xF0 strobe must preempt
                 // the motor task and its critical sections' surroundings so RX
                 // bytes are captured promptly (no-stretch slave cannot hold SCL
@@ -2268,10 +2484,11 @@ mod dc_only {
         }
 
         let (motors_ref, i2c1_bus, has_sensor, vsens_pin) =
-            init_board_and_motors(gd, vbus_adc, sbus, &initial_motors, boot_start).await;
+            init_board_and_motors(gd, vbus_adc, sbus, &initial_motors, &boot_luts, boot_start)
+                .await;
         rprintln!("System running.");
         motor_task(
-            motors_ref, i2c1_bus, leds, has_sensor, rtt_down, uart, vsens_pin,
+            motors_ref, i2c1_bus, leds, has_sensor, rtt_down, uart, vsens_pin, boot_luts,
         )
         .await;
     }

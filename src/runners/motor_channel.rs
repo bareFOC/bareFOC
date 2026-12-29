@@ -466,36 +466,18 @@ macro_rules! assemble_motor_channels {
                                         barefoc_core::traits::driver::PhaseState::PHASE_OFF,
                                     );
                                     let n = (coast_s * 20_000.0) as u32;
-                                    let mut peak = 0.0f32;
-                                    let mut prev_sign = 0i32;
-                                    let mut last_cross_us = 0u64;
-                                    let mut half_period_us = 0u32;
-                                    let mut have_period = false;
+                                    let mut coast = barefoc_core::motor::CoastdownEstimator::new();
                                     for _ in 0..n {
                                         if let Some(s) = low_side_adc.wait_sample(20_000) {
                                             let e = s.ph_v[0] - s.common_v;
-                                            if e.abs() > peak {
-                                                peak = e.abs();
-                                            }
-                                            let sign = if e >= 0.0 { 1 } else { -1 };
-                                            if prev_sign != 0 && sign != prev_sign {
-                                                let now = barefoc_core::common::time::Clock::now_us(clock) as u64;
-                                                if last_cross_us != 0 {
-                                                    half_period_us = now.saturating_sub(last_cross_us) as u32;
-                                                    have_period = true;
-                                                }
-                                                last_cross_us = now;
-                                            }
-                                            prev_sign = sign;
+                                            let now = barefoc_core::common::time::Clock::now_us(clock) as u64;
+                                            coast.observe(e, now);
                                         }
                                     }
                                     driver.disable();
-                                    let lambda_uwb = if have_period && half_period_us > 0 {
-                                        let t_e = 2.0 * half_period_us as f32 * 1.0e-6;
-                                        peak * t_e / core::f32::consts::TAU * 1.0e6
-                                    } else {
-                                        0.0
-                                    };
+                                    let peak = coast.peak_v;
+                                    let half_period_us = coast.half_period_us;
+                                    let lambda_uwb = coast.lambda_uwb();
                                     rprintln!(
                                         "[H] peak={}mV half_period={}us lambda={}uWb",
                                         (peak * 1000.0) as i32,
@@ -1658,12 +1640,7 @@ macro_rules! assemble_motor_channels {
                         let pos = encoder.get_angle();
                         if enc_prev_us != 0 && now_us > enc_prev_us {
                             let dt_s = (now_us - enc_prev_us) as f32 * 1.0e-6;
-                            let mut dpos = pos - prev_mot_pos;
-                            if dpos > core::f32::consts::PI {
-                                dpos -= core::f32::consts::TAU;
-                            } else if dpos < -core::f32::consts::PI {
-                                dpos += core::f32::consts::TAU;
-                            }
+                            let mut dpos = barefoc_core::motor::wrap_angle_pi(pos - prev_mot_pos);
                             mot_vel = mot_vel * 0.92 + (dpos / dt_s) * 0.08;
                         }
                         enc_prev_us = now_us;
@@ -1721,19 +1698,12 @@ macro_rules! assemble_motor_channels {
                         let mag_conf_i = (diag.mag_confidence * 1000.0) as i32;
                         let vel_conf_i = (diag.vel_confidence * 1000.0) as i32;
                         let resid_mv_i = (diag.voltage_residual_v * 1000.0) as i32;
-                        // Mechanical-equivalent estimated angle: observer works in
-                        // the drive electrical frame (inverted when dir_sign=-1),
-                        // encoder mt_el is mechanical-frame. Compare like-for-like.
-                        let est_mech_deg = barefoc_core::math::normalize_angle(
-                            dir_sign * last_est.electrical_angle,
-                        )
-                        .to_degrees() as i32;
-                        let mut est_err_deg = est_mech_deg - mt_el_deg;
-                        if est_err_deg > 180 {
-                            est_err_deg -= 360;
-                        } else if est_err_deg < -180 {
-                            est_err_deg += 360;
-                        }
+                        let est_err_deg = barefoc_core::motor::electrical_error_deg(
+                            last_est.electrical_angle,
+                            mot_pos,
+                            pole_pairs,
+                            dir_sign,
+                        );
                         if (flight.count as usize) < 64 {
                             let idx = flight.count as usize;
                             flight.entries[idx] = OrtegaSnap {

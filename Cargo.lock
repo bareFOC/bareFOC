@@ -138,6 +138,7 @@ dependencies = [
  "bare-bsp",
  "barefoc-core",
  "embedded-hal 1.0.0",
+ "embedded-hal-async",
  "embedded-io 0.6.1",
  "libm",
  "mt6xxx-rs",

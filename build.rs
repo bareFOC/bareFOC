@@ -270,19 +270,16 @@ fn main() {
     // discriminants (Tmag5273=2, As5600=3, As5048b=4, Mt6701=5,
     // As5047p=6, As5048a=7, Ma730=8, GenericSsi=9, Qei=10, Hall=11).
     // SSI sensors ride an SPI bus, so they also raise `has_spi_sensors`.
-    let supported_mask = board.supported_sensors_mask();
-    let has_sensor_id = |id: u16| (supported_mask & (1u16 << id)) != 0;
-    if has_sensor_id(2) || has_sensor_id(3) || has_sensor_id(4) {
+    if board.has_i2c_sensors() {
         println!("cargo:rustc-cfg=has_i2c_sensors");
     }
-    if has_sensor_id(6) || has_sensor_id(7) || has_sensor_id(8) || has_sensor_id(5) || has_sensor_id(9)
-    {
+    if board.has_spi_sensors() {
         println!("cargo:rustc-cfg=has_spi_sensors");
     }
-    if has_sensor_id(5) || has_sensor_id(9) {
+    if board.has_ssi_sensors() {
         println!("cargo:rustc-cfg=has_ssi_sensors");
     }
-    if has_sensor_id(10) || has_sensor_id(11) {
+    if board.has_qei_sensors() {
         println!("cargo:rustc-cfg=has_qei_sensors");
     }
 

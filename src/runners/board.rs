@@ -27,6 +27,7 @@ use crate::bsp::{N_JOINTS, N_MOTORS, N_SENSORS};
 
 pub static TMAG_DETECTED: AtomicBool = AtomicBool::new(false);
 pub static SAVE_CONFIG_REQUESTED: AtomicBool = AtomicBool::new(false);
+pub static REBOOT_APP_REQUESTED: AtomicBool = AtomicBool::new(false);
 pub static SCAN_SENSORS_REQUESTED: AtomicBool = AtomicBool::new(false);
 pub static SCAN_RESULTS_DIRTY: AtomicBool = AtomicBool::new(false);
 pub static SENSOR_PROXY_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -61,15 +62,9 @@ pub struct Basepri1RawMutex;
 unsafe impl embassy_sync::blocking_mutex::raw::RawMutex for Basepri1RawMutex {
     const INIT: Self = Self;
     fn lock<R>(&self, f: impl FnOnce() -> R) -> R {
-        let prev = cortex_m::register::basepri::read();
         // Mask P1+ (TIM7 service_once + TIM6) while leaving P0 (I2C2_EV/ER)
         // unmasked so NOSTRETCH byte pumping is never blocked.
-        if prev == 0 || prev > 0x10 {
-            unsafe { cortex_m::register::basepri::write(0x10) };
-        }
-        let out = f();
-        unsafe { cortex_m::register::basepri::write(prev) };
-        out
+        barefoc_stm32::stm32h5::platform::with_basepri_floor(0x10, f)
     }
 }
 

@@ -32,7 +32,7 @@ heapless = "0.8"
 
 barefoc-core = { path = "../barefoc-core", default-features = false, features = ["kinematics"] }
 bareboot-helper = { path = "../bareboot-helper" }
-barefoc-drivers = { path = "../barefoc-drivers/barefoc-drivers", default-features = false, features = ["encoders", "kinematics", "universal-sensor"] }
+barefoc-drivers = { path = "../barefoc-drivers/barefoc-drivers", default-features = false, features = ["encoders", "kinematics", "universal-sensor", "async"] }
 barefoc-commander = { path = "../barefoc-comms/barefoc-commander", default-features = false, features = ["barefoc", "embedded-io"] }
 barefoc-multibus = { path = "../barefoc-comms/barefoc-multibus", default-features = false, features = ["simplefoc-profile"] }
 barefoc-rtt = { path = "../barefoc-comms/barefoc-rtt", default-features = false, features = ["rtt-target"], optional = true }
@@ -105,6 +105,8 @@ nrf52840 = [
 ]
 bootloader = []
 kinematics-2dof = ["barefoc-core/kinematics-2dof"]
+calib-2d = []
+commander = []
 multi-motor = []
 self-test = []
 uart = []

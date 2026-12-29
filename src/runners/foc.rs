@@ -154,7 +154,6 @@ mod dc_only {
         Direction, Sensor, SensorBusControl, SensorConfig, SensorRuntimeConfig, SensorStatus,
     };
     use barefoc_core::traits::uid::HardwareUid;
-    use barefoc_core::DiscoveredSensor;
     use barefoc_stm32::stm32h5::flash_storage::{KinematicsFlashConfig, MAX_FLASH_LUT_POINTS};
     use barefoc_stm32::stm32h5::H5FlashStorage;
     use barefoc_stm32::{Stm32I2cBusControl, Stm32Uid};
@@ -368,46 +367,54 @@ mod dc_only {
         );
         boot_table.set_hardware_uid(&uid);
 
-        let blank_nvm = sector15_first_word == 0xFFFF_FFFF;
-        if blank_nvm {
-            let mask = clamp_coupling_mask(crate::bsp::KINEMATICS_COUPLING_MASK);
-            boot_kin.coupling_mask = mask;
-            boot_kin.sensor_map = crate::bsp::KINEMATICS_SENSOR_MAP;
-            boot_table.set_coupling_mask(mask);
+        let flash_corrupt =
+            (boot_table.hardware_error_status() & error_flags::FLASH_CORRUPT) != 0;
+        let decision = barefoc_core::motor::dc::commissioning::evaluate_boot_config(
+            sector15_first_word,
+            flash_corrupt,
+            mailbox_valid,
+            dynamic_node_id,
+            boot_table.node_id(),
+            derive_uid_node_id(&stm32_uid),
+            boot_kin.coupling_mask,
+            clamp_coupling_mask,
+        );
+        if decision.blank_nvm {
+            let mut names = [""; 4];
             for (idx, joint) in crate::bsp::KINEMATICS_JOINTS.iter().take(4).enumerate() {
-                boot_table.set_joint_name(idx, joint.name);
+                names[idx] = joint.name;
             }
+            let mut kin_mask = boot_kin.coupling_mask;
+            let mut kin_smap = boot_kin.sensor_map;
+            let _mask = barefoc_core::motor::dc::commissioning::apply_blank_nvm_defaults(
+                &mut boot_table,
+                &mut kin_mask,
+                &mut kin_smap,
+                barefoc_core::motor::dc::commissioning::BootSeedDefaults {
+                    raw_coupling_mask: crate::bsp::KINEMATICS_COUPLING_MASK,
+                    sensor_map: crate::bsp::KINEMATICS_SENSOR_MAP,
+                    joint_names: &names,
+                },
+                clamp_coupling_mask,
+            );
+            boot_kin.coupling_mask = kin_mask;
+            boot_kin.sensor_map = kin_smap;
             rprintln!(
                 "Seeded NVM mask=0x{:02X} j={}",
-                mask,
+                _mask,
                 crate::bsp::KINEMATICS_JOINT_COUNT
             );
         }
 
-        // A Tier 1 (BareBoot handoff) address is adopted now and persisted below so
-        // cold boots and brownouts answer at the same NVM static address without
-        // waiting for dynamic address assignment.
-        let (active_node_id, persist_node_id) =
-            barefoc_core::motor::dc::commissioning::resolve_boot_node_id(
-                mailbox_valid,
-                dynamic_node_id,
-                boot_table.node_id(),
-                derive_uid_node_id(&stm32_uid),
-            );
+        let active_node_id = decision.active_node_id;
         boot_table.set_node_id(active_node_id);
         ACTIVE_NODE_ID.store(active_node_id, Ordering::Relaxed);
 
-        let blank_corrupt_nvm = (boot_table.hardware_error_status() & error_flags::FLASH_CORRUPT)
-            != 0
-            && sector15_first_word == 0xFFFF_FFFF;
-        if blank_corrupt_nvm || persist_node_id {
-            if storage.save_config_v2(&boot_table, &boot_kin).is_ok() {
-                if blank_corrupt_nvm {
-                    boot_table.clear_error_flag(error_flags::FLASH_CORRUPT);
-                }
-                if persist_node_id {
-                }
-            }
+        if decision.should_persist
+            && storage.save_config_v2(&boot_table, &boot_kin).is_ok()
+            && decision.blank_corrupt_nvm
+        {
+            boot_table.clear_error_flag(error_flags::FLASH_CORRUPT);
         }
 
         let mut initial_motors = [barefoc_core::kinematics::SharedServoState::new_with_defaults(
@@ -440,16 +447,11 @@ mod dc_only {
             let mut dc = dc.borrow_mut();
             dc.motors = initial_motors;
             dc.kin = boot_kin.to_config();
-            let raw_mask = boot_kin.coupling_mask;
-            dc.coupling_mask = if raw_mask & !0x3F != 0 {
-                0
-            } else {
-                clamp_coupling_mask(raw_mask)
-            };
+            dc.coupling_mask = decision.effective_coupling_mask;
             for i in 0..N_MOTORS.min(4) {
                 dc.sensor_map[i] = boot_kin.sensor_map[i];
             }
-            if blank_nvm {
+            if decision.blank_nvm {
                 for (idx, joint) in crate::bsp::KINEMATICS_JOINTS
                     .iter()
                     .take(N_MOTORS)
@@ -1702,21 +1704,18 @@ mod dc_only {
             // `CurrentMirrorSense::get_phase_currents` reports the sensed
             // phase in `a` (signed) and 0.0 in `b`/`c` — best-available,
             // documented degraded. No current-sense backend -> NaN triple.
-            let sample_ts_us = CLOCK.now_us();
-            let sample_loop_us =
-                sample_ts_us.wrapping_sub(loop_start_us).min(u16::MAX as u32) as u16;
-            let raw_sensor_angle = motors[0]
-                .sensor()
-                .map(|s| s.raw_sensor_angle())
-                .unwrap_or(0.0);
-            let (phase_current_a, phase_current_b, phase_current_c) =
+            let hil = barefoc_core::common::diagnostics::RawHilTelemetry::pack(
+                loop_start_us,
+                CLOCK.now_us(),
+                motors[0].sensor().map(|s| s.raw_sensor_angle()).unwrap_or(0.0),
                 match motors[0].current_sense_mut() {
                     Some(cs) if cs.has_current_sense() => {
                         let p = cs.get_phase_currents();
-                        (p.a, p.b, p.c)
+                        Some((p.a, p.b, p.c))
                     }
-                    _ => (f32::NAN, f32::NAN, f32::NAN),
-                };
+                    _ => None,
+                },
+            );
 
             SHARED_CONTROL_TABLE.lock(|ct| {
                 let mut table = ct.borrow_mut();
@@ -1774,45 +1773,40 @@ mod dc_only {
                 // HIL raw telemetry (read-only diagnostics; does not
                 // alter PresentPosition or any config register).
                 table.set_raw_telemetry(
-                    sample_ts_us,
-                    sample_loop_us,
-                    raw_sensor_angle,
-                    phase_current_a,
-                    phase_current_b,
-                    phase_current_c,
+                    hil.sample_ts_us,
+                    hil.sample_loop_us,
+                    hil.raw_sensor_angle,
+                    hil.phase_current_a,
+                    hil.phase_current_b,
+                    hil.phase_current_c,
                 );
 
         #[cfg(not(has_sensor_dma))]
-                if !motors.iter().any(|m| m.enabled != 0)
-                    && (crate::runners::board::SCAN_SENSORS_REQUESTED
-                        .swap(false, Ordering::Relaxed)
-                        || table.check_and_clear_scan_sensors_request())
                 {
+                    let scan_req = crate::runners::board::SCAN_SENSORS_REQUESTED
+                        .swap(false, Ordering::Relaxed)
+                        || table.check_and_clear_scan_sensors_request();
                     let shared_i2c: &'static RefCell<I2c<'static, Blocking, Master>> =
                         unsafe { &*(*core::ptr::addr_of!(SENSOR_I2C_BUS)).as_ptr() };
                     let mut shared_dev = crate::hal::SharedI2cDevice::new(shared_i2c);
-                    let mut found =
-                        [DiscoveredSensor::empty(); barefoc_core::MAX_DISCOVERED_SENSORS];
-                    let count = barefoc_core::scan_i2c_all_with_health(
-                        &mut shared_dev,
-                        |freq| {
-                            let _ = i2c1_bus.set_bus_frequency_hz(freq);
-                        },
-                        |i2c, addr| crate::runners::sensor::probe_i2c_sensor_with_health(i2c, addr),
-                        &mut found,
-                    );
-                    let restore_hz = {
-                        let f = table.sensor_bus_freq_hz();
-                        if f > 0 {
-                            f
-                        } else {
-                            400_000
-                        }
-                    };
-                    let _ = i2c1_bus.set_bus_frequency_hz(restore_hz);
-                    table.set_scan_results(&found[..count]);
-                    crate::runners::board::SCAN_RESULTS_DIRTY.store(true, Ordering::Release);
-                    rprintln!("Scan: {}", count);
+                    if let Some((found, count)) =
+                        barefoc_core::sensors::discovery::dispatch_on_demand_scan(
+                            &mut shared_dev,
+                            motors.iter().any(|m| m.enabled != 0),
+                            scan_req,
+                            table.sensor_bus_freq_hz(),
+                            |freq| {
+                                let _ = i2c1_bus.set_bus_frequency_hz(freq);
+                            },
+                            |i2c, addr| {
+                                crate::runners::sensor::probe_i2c_sensor_with_health(i2c, addr)
+                            },
+                        )
+                    {
+                        table.set_scan_results(&found[..count]);
+                        crate::runners::board::SCAN_RESULTS_DIRTY.store(true, Ordering::Release);
+                        rprintln!("Scan: {}", count);
+                    }
                 }
 
         #[cfg(not(has_sensor_dma))]
@@ -1835,12 +1829,9 @@ mod dc_only {
 
         #[cfg(has_sensor_dma)]
                 if crate::runners::board::SENSOR_PROXY_REQUESTED.swap(false, Ordering::AcqRel) {
-                    let any_armed = motors.iter().any(|m| m.enabled != 0);
-                    let status = if any_armed {
-                        barefoc_core::SENSOR_PROXY_STATUS_MOTORS_ARMED
-                    } else {
-                        barefoc_core::SENSOR_PROXY_STATUS_UNSUPPORTED_BUS
-                    };
+                    let status = barefoc_core::sensors::discovery::resolve_sensor_proxy_dma_status(
+                        motors.iter().any(|m| m.enabled != 0),
+                    );
                     SHARED_DC.lock(|dc| {
                         let mut s = dc.borrow_mut();
                         s.sensor_proxy.cmd = barefoc_core::SENSOR_PROXY_CMD_NONE;

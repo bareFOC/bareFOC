@@ -13,7 +13,7 @@ use barefoc_multibus::register_coupling_mask_hook;
 #[cfg(bus_i3c)]
 use barefoc_stm32::bus_target_i3c::{ServiceOutcome, Stm32I3cTarget};
 #[cfg(bus_i2c)]
-use barefoc_stm32::bus_target_i2c::{ServiceOutcome, Stm32I2cTarget};
+use barefoc_stm32::bus_target_i2c::Stm32I2cTarget;
 #[cfg(bus_uart_multibus)]
 use barefoc_stm32::bus_target_uart_multibus::{
     MultibusServiceOutcome, Stm32UartMultibusTarget, UartMultibusPins,
@@ -393,27 +393,11 @@ unsafe fn service_i3c2_isr() {
     }
     I3C2_ISR_ACTIVITY.fetch_add(1, Ordering::Relaxed);
     let target = unsafe { &mut *(&raw mut TARGET_STORE).cast::<TargetType>() };
-    for _ in 0..16 {
-        match target.service_once() {
-            Ok(ServiceOutcome::Idle) => {
-                if !target.irq_events_pending() {
-                    break;
-                }
-            }
-            Ok(ServiceOutcome::WritePhase { bytes }) => {
-                record_host_bus_activity();
-                if bytes > 2 {
-                    latch_write_phase_to_shared_dc(target.server_mut().map_mut());
-                }
-            }
-            Ok(ServiceOutcome::ReadPhase { .. }) => {
-                record_host_bus_activity();
-            }
-            Ok(ServiceOutcome::WriteRejected { .. }) => {}
-            Err(_) => break,
-        }
-    }
-    target.unmask_irqs();
+    barefoc_stm32::stm32h5::bus_target_glue::service_i3c2_target_isr(
+        target,
+        record_host_bus_activity,
+        latch_write_phase_to_shared_dc,
+    );
 }
 
 #[cfg(bus_i3c)]
@@ -915,45 +899,31 @@ pub async fn i3c_target_task() {
         target.refresh_read_buffer();
         target.unmask_irqs();
     });
-    let mut sda_low_ms: u32 = 0;
-    let mut last_sda_check = Instant::now();
-    let mut last_telemetry_sync = Instant::now();
-    let mut last_isr_seq = I3C2_ISR_ACTIVITY.load(Ordering::Relaxed);
-    let mut last_isr_time = Instant::now();
+    let mut wd = barefoc_stm32::stm32h5::bus_target_glue::I3c2WatchdogState::new(
+        I3C2_ISR_ACTIVITY.load(Ordering::Relaxed),
+        Instant::now().as_millis() as u32,
+    );
 
     loop {
         if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
             crate::hal::watchdog_feed();
         }
-        let now = Instant::now();
-        if now.checked_duration_since(last_sda_check).map(|d| d.as_millis()).unwrap_or(0) >= 1 {
-            last_sda_check = now;
-            let (recovered, still_wedged, sda_low) = with_i3c2_target(|target| {
-                let (recovered, still_wedged) =
-                    target.check_and_recover_stuck_sda(&mut sda_low_ms, 50);
-                if recovered {
-                    target.unmask_irqs();
-                }
-                let sda_low = target.is_sda_low();
-                (recovered, still_wedged, sda_low)
-            });
+        let now_ms = Instant::now().as_millis() as u32;
+        if wd.should_check_sda(now_ms) {
+            let (recovered, still_wedged, _sda_low, health_override) =
+                with_i3c2_target(|target| wd.poll_stuck_sda(target));
+            if let Some(healthy) = health_override {
+                I3C2_BUS_HEALTHY.store(healthy, Ordering::Relaxed);
+            }
             if recovered {
-                I3C2_BUS_HEALTHY.store(!still_wedged, Ordering::Relaxed);
                 if still_wedged {
                     rprintln!("ERROR: I3C2 SDA stuck low after RCC_APB3RSTR; withholding IWDG feed.");
                 } else {
                     rprintln!("WARN: I3C2 stuck-SDA (>50 ms) recovered via RCC_APB3RSTR.");
                 }
-            } else if !sda_low {
-                I3C2_BUS_HEALTHY.store(true, Ordering::Relaxed);
             }
         }
-        if now
-            .checked_duration_since(last_telemetry_sync)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-            >= 1
-        {
+        if wd.should_sync_telemetry(now_ms) {
             let synced = with_i3c2_target(|target| {
                 if target.is_frame_idle() {
                     sync_telemetry_into_target(target.server_mut().map_mut());
@@ -963,22 +933,10 @@ pub async fn i3c_target_task() {
                 }
             });
             if synced {
-                last_telemetry_sync = now;
+                wd.mark_telemetry_synced(now_ms);
             }
         }
-        let isr_seq = I3C2_ISR_ACTIVITY.load(Ordering::Relaxed);
-        if isr_seq != last_isr_seq {
-            last_isr_seq = isr_seq;
-            last_isr_time = now;
-        } else if now
-            .checked_duration_since(last_isr_time)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-            >= 150
-        {
-            last_isr_time = now;
-            // After 150 ms with zero I3C2_EV/ER activity, no valid frame is in flight;
-            // recover unconditionally (including wedged partial RX frames where write_len > 0).
+        if wd.check_idle_soft_recover(I3C2_ISR_ACTIVITY.load(Ordering::Relaxed), now_ms) {
             with_i3c2_target(|target| {
                 target.soft_recover_preserve_addr();
             });
@@ -1074,40 +1032,15 @@ unsafe fn service_i2c2_isr() {
     }
     // SAFETY: initialized in `init_i2c_target` before interrupts are enabled.
     let target = unsafe { &mut *(&raw mut I2C_TARGET_STORE).cast::<I2cTargetType>() };
-    // Run the byte pump at P0, and run `service_once()` at P0 for reads,
-    // repeated-START pointer latches, and <=2-byte writes so NOSTRETCH byte 0
-    // is preloaded into TXDR in <1 us. Multi-byte write frames (>2 bytes)
-    // invoke RegMap write hooks (`SHARED_DC`/`SHARED_CONTROL_TABLE`, which use
-    // Basepri1RawMutex), so those STOPF completions defer to TIM7 (P1).
-    target.pump_isr::<embassy_stm32::peripherals::I2C2>();
-    if target.stage_write_frame::<embassy_stm32::peripherals::I2C2>() {
-        record_host_bus_activity();
+    barefoc_stm32::stm32h5::bus_target_glue::service_i2c2_target_isr::<
+        embassy_stm32::peripherals::I2C2,
+        _,
+        _,
+        _,
+    >(target, record_host_bus_activity, || {
         WRITE_FRAME_PENDING.store(true, Ordering::Release);
         cortex_m::peripheral::NVIC::pend(embassy_stm32::pac::Interrupt::TIM7);
-    }
-    for _ in 0..16 {
-        match target.service_once::<embassy_stm32::peripherals::I2C2>() {
-            Ok(ServiceOutcome::Idle) => break,
-            Ok(ServiceOutcome::WritePhase { bytes }) => {
-                record_host_bus_activity();
-                if bytes > 2 {
-                    WRITE_FRAME_PENDING.store(true, Ordering::Release);
-                    cortex_m::peripheral::NVIC::pend(embassy_stm32::pac::Interrupt::TIM7);
-                }
-            }
-            Ok(ServiceOutcome::ReadPhase { .. }) => {
-                record_host_bus_activity();
-            }
-            Ok(ServiceOutcome::WriteRejected { .. }) => {}
-            Err(_) => {
-                reset_i2c2(false);
-                target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
-                break;
-            }
-        }
-    }
-    target.speculative_prefill_from_rx2::<embassy_stm32::peripherals::I2C2>();
-    arm_i2c2_irqs();
+    });
 }
 
 #[cfg(bus_i2c)]
@@ -1118,42 +1051,14 @@ unsafe fn TIM7() {
     }
     if WRITE_FRAME_PENDING.swap(false, Ordering::AcqRel) {
         let (sel, motors) = with_i2c2_map(|target| {
-            if let Some(res) = target.apply_staged_write_frame::<embassy_stm32::peripherals::I2C2>() {
-                match res {
-                    Ok(ServiceOutcome::WritePhase { .. })
-                    | Ok(ServiceOutcome::ReadPhase { .. }) => {
-                        record_host_bus_activity();
-                    }
-                    Ok(ServiceOutcome::WriteRejected { .. })
-                    | Ok(ServiceOutcome::Idle) => {}
-                    Err(_) => {
-                        reset_i2c2(false);
-                        target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
-                    }
-                }
-            }
-            for _ in 0..16 {
-                match target.service_once::<embassy_stm32::peripherals::I2C2>() {
-                    Ok(ServiceOutcome::Idle) => break,
-                    Ok(ServiceOutcome::WritePhase { .. }) => {
-                        record_host_bus_activity();
-                    }
-                    Ok(ServiceOutcome::ReadPhase { .. }) => {
-                        record_host_bus_activity();
-                    }
-                    Ok(ServiceOutcome::WriteRejected { .. }) => {}
-                    Err(_) => {
-                        reset_i2c2(false);
-                        target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
-                        break;
-                    }
-                }
-            }
+            barefoc_stm32::stm32h5::bus_target_glue::service_i2c2_deferred_write::<
+                embassy_stm32::peripherals::I2C2,
+                _,
+                _,
+                _,
+            >(target, record_host_bus_activity);
             let handler = target.server_mut().map_mut().handler();
-            let sel = handler.selected();
-            let motors = handler.motors;
-            arm_i2c2_irqs();
-            (sel, motors)
+            (handler.selected(), handler.motors)
         });
         apply_shared_dc_latch(sel, motors);
     }
@@ -1193,35 +1098,23 @@ fn with_i2c2_target<R>(f: impl FnOnce(&mut I2cTargetType) -> R) -> R {
 pub async fn i2c_target_task() {
     // Reuse the generic host-bus liveness/health flags (shared state module).
     I3C_TARGET_ALIVE.store(true, Ordering::Relaxed);
-    let mut stuck_ms: u32 = 0;
-    let mut tick: u32 = 0;
+    let mut wd = barefoc_stm32::stm32h5::bus_target_glue::I2c2WatchdogState::new();
     loop {
         if I3C2_BUS_HEALTHY.load(Ordering::Relaxed) {
             crate::hal::watchdog_feed();
         }
-        let (recovered, healthy) =
-            barefoc_stm32::stm32h5::platform::check_and_recover_i2c2_stuck_bus(
-                &mut stuck_ms,
-                50,
-                || {
-                    I3C2_BUS_HEALTHY.store(false, Ordering::Relaxed);
-                    with_i2c2_target(|target| {
-                        reset_i2c2(true);
-                        target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
-                    });
-                },
-            );
-        if healthy {
-            I3C2_BUS_HEALTHY.store(true, Ordering::Relaxed);
+        let (health_override, do_sync) = wd.step(10, || {
+            I3C2_BUS_HEALTHY.store(false, Ordering::Relaxed);
+            with_i2c2_target(|target| {
+                reset_i2c2(true);
+                target.rearm_pump::<embassy_stm32::peripherals::I2C2>();
+            });
+        });
+        if let Some(healthy) = health_override {
+            I3C2_BUS_HEALTHY.store(healthy, Ordering::Relaxed);
         }
-        let _ = recovered;
-        // Telemetry sync runs under `interrupt::free` (via
-        // `with_i2c2_target`), i.e. with the pump ISR masked off: at 1 MHz
-        // the RX FIFO budget is a few byte-times, so the sync is throttled
-        // to every 10th 1 ms tick (freshness ≤10 ms) and its register
-        // offsets are compile-time constants (see `sync_telemetry_into_target`).
-        tick = tick.wrapping_add(1);
-        if tick % 10 == 0 {
+        // Telemetry sync runs under `interrupt::free` (throttled to 10 ms).
+        if do_sync {
             sync_telemetry_into_target_chunked();
         }
         Timer::after_millis(1).await;

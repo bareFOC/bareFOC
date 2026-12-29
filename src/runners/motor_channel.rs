@@ -48,7 +48,8 @@ macro_rules! assemble_motor_channels {
             let sens = board.spi_sensor_buses.0;
 
             let mut spi_cfg = SpiConfig::default();
-            spi_cfg.frequency = embassy_stm32::time::mhz(1);
+            let mt_cfg = barefoc_stm32::stm32h5::motor_channel_helpers::Mt6701SpiBringupParams::miniata();
+            spi_cfg.frequency = embassy_stm32::time::hz(mt_cfg.frequency_hz);
             spi_cfg.mode = MODE_1;
             let spi = Spi::new_blocking_rxonly(sens.bus, sens.sck, sens.miso, spi_cfg);
             let spi_bus = RefCell::new(spi);
@@ -59,7 +60,7 @@ macro_rules! assemble_motor_channels {
             >::build_mt6701(
                 $crate::runners::motor_channel::SharedSpiDevice::new(&spi_bus, shared_cs.motor),
                 SpiMode::Mode1,
-                3,
+                mt_cfg.max_retries,
             );
 
             let ch1 = PwmPin::new(slot.inh_c, OutputType::PushPull);
@@ -91,14 +92,13 @@ macro_rules! assemble_motor_channels {
                 Some(en_b),
                 Some(en_c),
             );
+            let drv_cfg = barefoc_stm32::stm32h5::motor_channel_helpers::Drv8311BringupParams::miniata();
             let mut driver = Drv8311HDriver3PWM::new(bldc_pwm)
                 .with_sleep_pin(drv_sleep)
-                // Bench-verified 2026-12-09: Miniata GAIN pin floats (Hi-Z)
-                // -> hardware strap 1.0 V/A. fw 0.25 read currents 4x high
-                // (the 0.12 ohm R_fit anomaly + I/f pull-in failures).
+                // Bench-verified 2026-12-09: Miniata GAIN pin floats (Hi-Z) -> 1.0 V/A.
                 .with_csa_gain(Drv8311CsaGain::Gain1V0);
-            driver.params_mut().voltage_power_supply = 5.0;
-            driver.params_mut().voltage_limit = 1.5;
+            driver.params_mut().voltage_power_supply = drv_cfg.voltage_power_supply;
+            driver.params_mut().voltage_limit = drv_cfg.voltage_limit;
             let _ = driver.init();
             driver.disable();
 
@@ -110,37 +110,13 @@ macro_rules! assemble_motor_channels {
 
             let mut encoder = encoder;
             let clock = &$crate::hal::CLOCK;
-            embassy_time::Timer::after_millis(20).await;
+            embassy_time::Timer::after_millis(mt_cfg.powerup_delay_ms).await;
             {
                 use barefoc_core::traits::sensor::Sensor as _;
                 encoder.init(clock);
             }
             let mut low_side_adc = barefoc_stm32::foc_adc::Stm32LowSideFocAdc::new(
-                barefoc_stm32::foc_adc::LowSideFocConfig {
-                    csa_channels: [18, 19, 3], // PA4=INP18, PA5=INP19, PA6=INP3
-                    vbus_or_phx_channel: 0,    // PA0=INP0
-                    ph_channels: [1, 14, 15],  // PA1=INP1, PA2=INP14, PA3=INP15
-                    // Must match the DRV8311H hardware GAIN strap: floating
-                    // pin = 1.0 V/A (verified 2026-12-09 via J DC step +
-                    // PSU anchor: fw ia 6.41A @0.25 vs PSU-implied true
-                    // 1.69A, factor ~4). The earlier 0.50 value halved
-                    // currents the other way (8 Dec audit) — both wrong
-                    // because the strap was assumed, never measured.
-                    csa_gain_v_per_a: 1.0,
-                    // Bench-measured 2026-12-08: default 11.0 over-reads by ~2.9x
-                    // (13.7 V reported @5 V bus, 25.5 V @9 V); ~3.73 fits both.
-                    vbus_scale: 3.73,
-                    // Sample regular PH_x frame mid-active-vector (OC5 @ ARR/2):
-                    // the only instant a tri-stated phase shows its BEMF.
-                    regular_trigger_oc5_mid: true,
-                    // Coherent pair capture (OC5 [COMMON, PH_aim]) implemented
-                    // in HAL but DISABLED: poll-model two-stage capture misses
-                    // the SQ1 EOC window systematically (frame stale on bench);
-                    // needs IRQ/DMA capture — see report S9.11. TRGO2 rotation
-                    // feed restored below.
-                    regular_bemf_pair: false,
-                    ..Default::default()
-                },
+                barefoc_stm32::stm32h5::motor_channel_helpers::miniata_low_side_foc_config(),
                 barefoc_stm32::foc_adc::SampleProfile::LowSideFoc,
             );
             let mut sensorless = barefoc_core::motor::UniversalSensorless::new(
@@ -637,10 +613,11 @@ macro_rules! assemble_motor_channels {
                 Some(barefoc_core::traits::driver::NoPin),
                 Some(barefoc_core::traits::driver::NoPin),
             );
+            let drv_cfg = barefoc_stm32::stm32h5::motor_channel_helpers::Drv8311BringupParams::hybrid();
             let mut driver =
                 Drv8311HDriver3PWM::new(bldc_pwm).with_csa_gain(Drv8311CsaGain::Gain0V25);
-            driver.params_mut().voltage_power_supply = 5.0;
-            driver.params_mut().voltage_limit = 1.5;
+            driver.params_mut().voltage_power_supply = drv_cfg.voltage_power_supply;
+            driver.params_mut().voltage_limit = drv_cfg.voltage_limit;
             let _ = driver.init();
             driver.disable();
 

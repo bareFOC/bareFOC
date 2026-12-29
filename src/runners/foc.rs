@@ -140,8 +140,7 @@ mod dc_only {
         apply_calib2d_result, DcCalib2DEnv, DcCalib2DHost, DcCalib2DRuntime,
     };
     use barefoc_core::motor::dc::commissioning::{
-        enter_calibration_probe, plan_dc_calibration_probe, restore_calibration_probe,
-        step_supervisor, DcCalibSavedMode, DcProbeLimits, DcSupervisorState,
+        restore_calibration_probe, step_supervisor, DcCalibSavedMode, DcSupervisorState,
     };
     use barefoc_core::motor::dc::{DCMotor, DummyCurrentSense, DummySensor};
     use barefoc_core::motor::enums::{MotionControlType, TorqueControlType};
@@ -910,6 +909,63 @@ mod dc_only {
 
         rprintln!("{} 1kHz", crate::bsp::BOARD_NAME);
 
+        struct FocLimitCalibHost;
+        impl barefoc_core::motor::dc::commissioning::DcLimitCalibHost for FocLimitCalibHost {
+            fn on_started(&mut self, idx: usize) {
+                SHARED_DC.lock(|dc| {
+                    let mut dc = dc.borrow_mut();
+                    dc.motors[idx].calib_cmd = 0;
+                    dc.motors[idx].enabled = true;
+                    dc.motors[idx].controller_mode = MotionControlType::velocity as u8;
+                });
+            }
+            fn on_aborted(&mut self, idx: usize, controller_mode: u8) {
+                SHARED_DC.lock(|dc| {
+                    let mut dc = dc.borrow_mut();
+                    dc.motors[idx].calib_cmd = 0;
+                    dc.motors[idx].enabled = false;
+                    dc.motors[idx].controller_mode = controller_mode;
+                });
+            }
+            fn on_completed(
+                &mut self,
+                idx: usize,
+                min_p: f32,
+                max_p: f32,
+                controller_mode: Option<u8>,
+            ) {
+                SHARED_DC.lock(|dc| {
+                    let mut dc = dc.borrow_mut();
+                    dc.motors[idx].enabled = false;
+                    if let Some(m) = controller_mode {
+                        dc.motors[idx].controller_mode = m;
+                    }
+                    dc.motors[idx].min_position_limit = min_p;
+                    dc.motors[idx].max_position_limit = max_p;
+                });
+                SHARED_CONTROL_TABLE.lock(|ct| {
+                    let mut table = ct.borrow_mut();
+                    table.write_f32(REG_MIN_POSITION_LIMIT, min_p);
+                    table.write_f32(REG_MAX_POSITION_LIMIT, max_p);
+                });
+            }
+            fn on_error(&mut self, idx: usize, controller_mode: Option<u8>) {
+                SHARED_DC.lock(|dc| {
+                    let mut dc = dc.borrow_mut();
+                    dc.motors[idx].enabled = false;
+                    if let Some(m) = controller_mode {
+                        dc.motors[idx].controller_mode = m;
+                    }
+                });
+            }
+            fn request_rw_sync(&mut self) {
+                RW_SYNC_NEEDED.store(true, Ordering::Release);
+            }
+            fn request_flash_save(&mut self) {
+                SAVE_CONFIG_REQUESTED.store(true, Ordering::Relaxed);
+            }
+        }
+
         loop {
             ticker.next().await;
             // HIL raw-telemetry epoch: tick start for LoopTimeUs (the
@@ -1193,56 +1249,23 @@ mod dc_only {
             for i in 0..N_MOTORS {
                 let s = motor_states[i];
 
-                if s.calib_cmd == 1 && !calibrators[i].is_discovering_limits() {
-                    let has_cs = motors[i]
-                        .current_sense()
-                        .map(|cs| cs.has_current_sense())
-                        .unwrap_or(false);
-                    let plan = plan_dc_calibration_probe(
-                        s.current_limit,
-                        s.voltage_limit,
-                        has_cs,
-                        crate::bsp::CALIB_MAX_CURRENT_A,
-                        crate::bsp::CALIB_MAX_VOLTAGE_V,
-                    );
-                    let max_volt_v = plan.probe_voltage_v;
-                    calibrators[i].config.probe_current_a = plan.probe_current_a;
-                    calibrators[i].config.probe_voltage_v = plan.probe_voltage_v;
-                    calibrators[i].config.probe_limit = plan.probe_limit;
-                    let probe_lim = plan.probe_limit;
-                    calib1d_saved_mode[i] = Some(DcCalibSavedMode {
-                        torque_controller: motors[i].torque_controller,
-                        controller_mode: s.controller_mode,
-                    });
-                    enter_calibration_probe(
-                        &mut motors[i],
-                        s.controller_mode,
-                        has_cs,
-                        DcProbeLimits::new(probe_lim, max_volt_v, crate::bsp::CALIB_MAX_CURRENT_A),
-                    );
-                    calibrators[i].start_discover_limits(CLOCK.now_us());
-                    SHARED_DC.lock(|dc| {
-                        let mut dc = dc.borrow_mut();
-                        dc.motors[i].calib_cmd = 0;
-                        dc.motors[i].enabled = true;
-                        dc.motors[i].controller_mode = MotionControlType::velocity as u8;
-                    });
-                    motor_states[i].enabled = true;
-                    motor_states[i].controller_mode = MotionControlType::velocity as u8;
-                    RW_SYNC_NEEDED.store(true, Ordering::Release);
-                } else if (s.calib_cmd == 2 || s.calib_cmd == 8)
-                    && calibrators[i].is_discovering_limits()
-                {
-                    calibrators[i].abort();
-                    if let Some(saved) = calib1d_saved_mode[i].take() {
-                        let mode =
-                            restore_probe_and_publish(&mut motors[i], saved, s.current_limit, i);
-                        motor_states[i].controller_mode = mode;
-                    }
-                    SHARED_DC.lock(|dc| dc.borrow_mut().motors[i].calib_cmd = 0);
-                    motor_states[i].enabled = false;
-                    RW_SYNC_NEEDED.store(true, Ordering::Release);
-                }
+                let has_cs = motors[i]
+                    .current_sense()
+                    .map(|cs| cs.has_current_sense())
+                    .unwrap_or(false);
+                let mut limit_host = FocLimitCalibHost;
+                barefoc_core::motor::dc::commissioning::handle_1dof_calib_commands(
+                    i,
+                    &mut calibrators[i],
+                    &mut calib1d_saved_mode[i],
+                    &mut motors[i],
+                    &mut motor_states[i],
+                    has_cs,
+                    crate::bsp::CALIB_MAX_CURRENT_A,
+                    crate::bsp::CALIB_MAX_VOLTAGE_V,
+                    &CLOCK,
+                    &mut limit_host,
+                );
 
                 #[cfg(all(kinematics_2dof, feature = "calib-2d"))]
                 {
@@ -1472,9 +1495,14 @@ mod dc_only {
                                 .unwrap_or(false);
                             #[cfg(not(kinematics_2dof))]
                             let is_2dof_sensor = i == 0;
-                            let same_xyz = (xyz[0] - xyz[1]).abs() < 1e-3
-                                && (xyz[1] - xyz[2]).abs() < 1e-3;
-                            if coupling_mask != 0 && is_2dof_sensor && xyz[3] < 160.0 && !same_xyz {
+                            if coupling_mask != 0
+                                && is_2dof_sensor
+                                && barefoc_core::common::sensor_recovery::should_accept_2dof_mag_sample(
+                                    xyz[3],
+                                    mag_xyz[i],
+                                    xyz,
+                                )
+                            {
                                 let mag = tmag_rs::MagneticField3D::new(xyz[0], xyz[1], xyz[2]);
                                 if let Some(angles) = mag.plane_angles_guarded(
                                     tmag_rs::MagneticField3D::DEFAULT_MIN_MAGNITUDE_MT,
@@ -1569,50 +1597,17 @@ mod dc_only {
                 let mut wrapped: [&mut DCMotorType; N_MOTORS] = motors.each_mut();
                 let mut any_1dof_calib = false;
                 for i in 0..N_MOTORS {
-                    if calibrators[i].is_discovering_limits() {
+                    let mut limit_host = FocLimitCalibHost;
+                    if barefoc_core::motor::dc::commissioning::step_1dof_limit_discovery(
+                        i,
+                        &mut calibrators[i],
+                        &mut calib1d_saved_mode[i],
+                        &mut wrapped[i],
+                        motor_states[i].current_limit,
+                        &CLOCK,
+                        &mut limit_host,
+                    ) {
                         any_1dof_calib = true;
-                        match calibrators[i].step_discover_limits(&mut wrapped[i], &CLOCK) {
-                            Ok(None) => {}
-                            Ok(Some((min_p, max_p))) => {
-                                if let Some(saved) = calib1d_saved_mode[i].take() {
-                                    restore_probe_and_publish(
-                                        &mut *wrapped[i],
-                                        saved,
-                                        motor_states[i].current_limit,
-                                        i,
-                                    );
-                                } else {
-                                    wrapped[i].disable();
-                                    SHARED_DC.lock(|dc| dc.borrow_mut().motors[i].enabled = false);
-                                }
-                                SHARED_DC.lock(|dc| {
-                                    let mut dc = dc.borrow_mut();
-                                    dc.motors[i].min_position_limit = min_p;
-                                    dc.motors[i].max_position_limit = max_p;
-                                });
-                                SHARED_CONTROL_TABLE.lock(|ct| {
-                                    let mut table = ct.borrow_mut();
-                                    table.write_f32(REG_MIN_POSITION_LIMIT, min_p);
-                                    table.write_f32(REG_MAX_POSITION_LIMIT, max_p);
-                                });
-                                RW_SYNC_NEEDED.store(true, Ordering::Release);
-                                SAVE_CONFIG_REQUESTED.store(true, Ordering::Relaxed);
-                            }
-                            Err(_) => {
-                                if let Some(saved) = calib1d_saved_mode[i].take() {
-                                    restore_probe_and_publish(
-                                        &mut *wrapped[i],
-                                        saved,
-                                        motor_states[i].current_limit,
-                                        i,
-                                    );
-                                } else {
-                                    wrapped[i].disable();
-                                    SHARED_DC.lock(|dc| dc.borrow_mut().motors[i].enabled = false);
-                                }
-                                RW_SYNC_NEEDED.store(true, Ordering::Release);
-                            }
-                        }
                     }
                 }
                 if assembly.coupling_mask() == 0 || any_1dof_calib {
@@ -1738,16 +1733,17 @@ mod dc_only {
                     &mut table,
                 );
 
-                let desired_pwm_hz = table.pwm_frequency_hz();
-                if desired_pwm_hz != active_pwm_freq_hz {
-                    let any_armed = motors.iter().any(|m| m.enabled != 0);
-                    if any_armed {
-                        table.write_u32(
-                            barefoc_core::control_table::REG_PWM_FREQUENCY_HZ,
-                            active_pwm_freq_hz,
-                        );
-                    } else {
-                        active_pwm_freq_hz = desired_pwm_hz;
+                match barefoc_core::motor::dc::commissioning::evaluate_pwm_freq_change(
+                    table.pwm_frequency_hz(),
+                    active_pwm_freq_hz,
+                    motors.iter().any(|m| m.enabled != 0),
+                ) {
+                    barefoc_core::motor::dc::commissioning::PwmFreqDecision::Unchanged => {}
+                    barefoc_core::motor::dc::commissioning::PwmFreqDecision::RejectArmed(cur) => {
+                        table.write_u32(barefoc_core::control_table::REG_PWM_FREQUENCY_HZ, cur);
+                    }
+                    barefoc_core::motor::dc::commissioning::PwmFreqDecision::Apply(freq) => {
+                        active_pwm_freq_hz = freq;
                         crate::bsp::embassy_bsp::set_dc_pwm_frequency_hz!(active_pwm_freq_hz);
                         for m in motors.iter_mut() {
                             if let Some(drv) = m.driver_mut() {
@@ -1954,14 +1950,20 @@ mod dc_only {
             }
 
             let now_ms = Instant::now().as_millis() as u32;
-            let connected = HOST_BUS_SEEN.load(Ordering::Relaxed)
-                && now_ms.wrapping_sub(HOST_BUS_LAST_MS.load(Ordering::Relaxed)) < 1500;
-            indicators.update_comm_heartbeat(now_ms, connected);
-            let has_warning = !TMAG_DETECTED.load(Ordering::Relaxed) || ct_err != 0;
-            indicators.update_warning(now_ms, has_warning);
-
             let any_enabled = motors.iter().any(|m| m.enabled != 0);
-            let log_interval = if any_enabled { 100 } else { 500 };
+            let led_status = barefoc_core::common::diagnostics::evaluate_comm_led_status(
+                HOST_BUS_SEEN.load(Ordering::Relaxed),
+                HOST_BUS_LAST_MS.load(Ordering::Relaxed),
+                now_ms,
+                1500,
+                TMAG_DETECTED.load(Ordering::Relaxed),
+                ct_err,
+                any_enabled,
+            );
+            indicators.update_comm_heartbeat(now_ms, led_status.connected);
+            indicators.update_warning(now_ms, led_status.has_warning);
+            let has_warning = led_status.has_warning;
+            let log_interval = led_status.log_interval;
             if loop_count % log_interval == 0 {
                 if let Some(ref mut uled) = indicators.universal {
                     if has_warning {

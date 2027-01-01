@@ -62,7 +62,6 @@ stm32h5 = [
     "dep:embassy-stm32",
     "embassy-stm32/stm32h503kb",
     "barefoc-stm32/stm32h5",
-    "barefoc-stm32/multibus",
     "barefoc-stm32/bareboot",
     "barefoc-stm32/katapult",
 ]
@@ -113,6 +112,7 @@ commander = []
 multi-motor = []
 self-test = []
 uart = []
+multibus = ["barefoc-stm32/multibus"]
 uart-multibus = ["barefoc-stm32/uart-multibus"]
 defmt = []
 time = []

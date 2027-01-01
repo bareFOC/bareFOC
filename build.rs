@@ -17,6 +17,10 @@ fn emit_check_cfg() {
         "bus_i2c",
         "bus_uart",
         "bus_uart_multibus",
+        "uart_wire_split",
+        "uart_wire_single_hdsel",
+        "uart_wire_single_tied",
+        "uart_wire_rs485",
         "bus_can",
         "drv_drv8411a",
         "drv_drv8316",
@@ -174,7 +178,26 @@ fn main() {
         "i3c" => println!("cargo:rustc-cfg=bus_i3c"),
         "i2c" => println!("cargo:rustc-cfg=bus_i2c"),
         "uart" => println!("cargo:rustc-cfg=bus_uart"),
-        "uart-multibus" => println!("cargo:rustc-cfg=bus_uart_multibus"),
+        "uart-multibus" => {
+            println!("cargo:rustc-cfg=bus_uart_multibus");
+            println!("cargo:rustc-cfg=uart_wire_split");
+        }
+        "uart-single-wire" => {
+            println!("cargo:rustc-cfg=bus_uart_multibus");
+            let has_data = board
+                .primary_host_port()
+                .and_then(|(_, p)| p.data_pin.as_ref())
+                .is_some();
+            if has_data {
+                println!("cargo:rustc-cfg=uart_wire_single_hdsel");
+            } else {
+                println!("cargo:rustc-cfg=uart_wire_single_tied");
+            }
+        }
+        "rs485" => {
+            println!("cargo:rustc-cfg=bus_uart_multibus");
+            println!("cargo:rustc-cfg=uart_wire_rs485");
+        }
         "can" | "fdcan" => println!("cargo:rustc-cfg=bus_can"),
         _ => {}
     }

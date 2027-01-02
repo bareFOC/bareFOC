@@ -16,7 +16,7 @@ use embassy_time::{with_timeout, Duration};
 
 #[cfg(has_sensor_dma)]
 pub use barefoc_core::common::sensor_recovery::{
-    SensorErrorTracker, SENSOR_READ_TIMEOUT_US, SENSOR_RECOVER_THRESHOLD,
+    sensor_read_timeout_us, SensorErrorTracker, SENSOR_READ_TIMEOUT_US, SENSOR_RECOVER_THRESHOLD,
 };
 
 /// Result of one timeout-guarded async sensor acquisition.
@@ -27,6 +27,8 @@ pub struct AsyncSample {
     pub angle: f32,
     /// `None` on success, otherwise the timeout/bus/invalid cause.
     pub error: Option<SensorError>,
+    /// `true` when `bus.recover_bus()` ran and succeeded during this sample.
+    pub recovered: bool,
 }
 
 /// Acquire one sample from an async sensor, bounded by `timeout_us`.
@@ -57,13 +59,17 @@ where
             Err(_) => (Some(SensorError::Timeout), tracker.record_err()),
         };
 
-    if should_recover && bus.recover_bus().is_ok() {
+    let recovered = if should_recover && bus.recover_bus().is_ok() {
         tracker.reset();
-    }
+        true
+    } else {
+        false
+    };
     *consecutive_errors = tracker.consecutive_errors();
 
     AsyncSample {
         angle: sensor.cached_angle(),
         error,
+        recovered,
     }
 }
